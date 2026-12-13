@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import soundfile as sf
 
-from .microscope import _cqt_semitone_36bpo
+from .microscope import _cqt_semitone_36bpo, midi_to_name
 from .schema import BandScore, NoteEvent, TrackScore
 
 
@@ -233,6 +233,99 @@ def _bar_cqt_similarity(
     return results
 
 
+def _compute_window_diagnostics(
+    orig_sig: np.ndarray,
+    synth_sig: np.ndarray,
+    sr: int,
+    score: BandScore,
+    windows: list[dict],
+    fmin_midi: int = 40,
+    fmax_midi: int = 76,
+    max_items_per_window: int = 12,
+) -> dict[str, dict]:
+    """
+    Compute structured per-8th-note Missing & Extra note diagnostics for high-residual windows.
+    Enables vision+code Harnesses (Claude Code, Codex, DeepSeek) without native audio listening
+    to self-correct missed notes, octave slips, and spurious extra notes directly from JSON!
+    """
+    n_semi = fmax_midi - fmin_midi + 1
+    hop = 256
+    C_o = _cqt_semitone_36bpo(orig_sig, sr, fmin_midi, n_semi, hop)
+    C_s = _cqt_semitone_36bpo(synth_sig, sr, fmin_midi, n_semi, hop)
+    n_frames = min(C_o.shape[1], C_s.shape[1])
+    C_o, C_s = C_o[:, :n_frames], C_s[:, :n_frames]
+
+    # Suppress 2nd harmonic (+12st) so diagnostics point to true fundamentals!
+    def _suppress_2nd(mat: np.ndarray) -> np.ndarray:
+        out = mat.copy()
+        for i in range(12, n_semi):
+            out[i] = np.maximum(0.0, out[i] - 0.55 * mat[i - 12])
+        return out
+
+    Fo = _suppress_2nd(C_o)
+    Fs = _suppress_2nd(C_s)
+    times = librosa.frames_to_time(np.arange(n_frames), sr=sr, hop_length=hop)
+
+    # Normalize both matrices to their 98th percentile so relative energies are directly comparable
+    scale_o = max(float(np.percentile(Fo, 98)), 1e-4)
+    scale_s = max(float(np.percentile(Fs, 98)), 1e-4)
+    Fo_n = Fo / scale_o
+    Fs_n = Fs / scale_s
+
+    diagnostics: dict[str, dict] = {}
+    for w in windows:
+        b0, b1 = int(w["bar_start"]), int(w["bar_end"])
+        tag = f"B{b0:03d}_{b1:03d}"
+        missing: list[dict] = []
+        extra: list[dict] = []
+
+        for b in range(b0, b1 + 1):
+            if b < 1 or b > len(score.grid.bars):
+                continue
+            bm = score.grid.bars[b - 1]
+            bd = (bm.end_sec - bm.start_sec) / 8.0
+            for e in range(8):
+                ws, we = bm.start_sec + e * bd, bm.start_sec + (e + 1) * bd
+                idx = np.where((times >= ws) & (times < we))[0]
+                if not len(idx):
+                    continue
+                vo = np.mean(Fo_n[:, idx], axis=1)
+                vs = np.mean(Fs_n[:, idx], axis=1)
+                beat_lbl = round(1.0 + e * 0.5, 1)
+
+                # Missing: strong fundamental in original (>0.45), weak/absent in synth (<0.18)
+                top_o = int(np.argmax(vo))
+                if vo[top_o] >= 0.45 and vs[top_o] < 0.18:
+                    missing.append({
+                        "bar": b,
+                        "beat": beat_lbl,
+                        "note": midi_to_name(fmin_midi + top_o),
+                        "midi": fmin_midi + top_o,
+                        "orig_strength": round(float(vo[top_o]), 2),
+                        "synth_strength": round(float(vs[top_o]), 2),
+                    })
+
+                # Extra / Wrong: strong in synth (>0.45), weak/absent in original (<0.18)
+                top_s = int(np.argmax(vs))
+                if vs[top_s] >= 0.45 and vo[top_s] < 0.18:
+                    extra.append({
+                        "bar": b,
+                        "beat": beat_lbl,
+                        "note": midi_to_name(fmin_midi + top_s),
+                        "midi": fmin_midi + top_s,
+                        "orig_strength": round(float(vo[top_s]), 2),
+                        "synth_strength": round(float(vs[top_s]), 2),
+                    })
+
+        missing.sort(key=lambda x: x["orig_strength"], reverse=True)
+        extra.sort(key=lambda x: x["synth_strength"], reverse=True)
+        diagnostics[tag] = {
+            "missing_in_score": missing[:max_items_per_window],
+            "extra_or_wrong_in_score": extra[:max_items_per_window],
+        }
+    return diagnostics
+
+
 def run_audition(
     score: BandScore,
     work_dir: str | Path,
@@ -408,6 +501,10 @@ def run_audition(
     mean_lead_cos = round(float(np.mean([b["cosine"] for b in bar_lead_stats])) * 100.0, 1) if bar_lead_stats else None
     mean_guitar_cos = round(float(np.mean([b["cosine"] for b in bar_guitar_stats])) * 100.0, 1) if bar_guitar_stats else None
 
+    bar_diagnostics = {}
+    if ref_audio is not None and top_windows:
+        bar_diagnostics = _compute_window_diagnostics(ref_audio, syn_audio, sr, score, top_windows)
+
     report = {
         "synth_files": {
             "lead": str(p_lead),
@@ -417,6 +514,7 @@ def run_audition(
         "mean_lead_exact_cqt_pct": mean_lead_cos,
         "mean_guitars_exact_cqt_pct": mean_guitar_cos,
         "top_mismatch_windows": top_windows,
+        "bar_diagnostics": bar_diagnostics,
         "ab_clips": ab_clips,
         "residual_overview_png": overview_png,
     }

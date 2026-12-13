@@ -84,6 +84,21 @@ band-tab-ai audit "./work/song/band_score.json" \
 
 ---
 
+## 🤖 选择你的 AI Harness（一条命令安装适配包）
+
+所有 Harness 共享同一套 Python 内核，根据不同模型的原生能力提供专属适配包：
+
+| Harness | 启用能力组合 | 适配目录 | 一键安装命令 |
+| --- | --- | --- | --- |
+| **Antigravity (Gemini)** | 视觉看频谱 + **原生音频短片段听辨** + 残差 JSON | [harnesses/antigravity/](harnesses/antigravity/) | `band-tab-ai init-harness antigravity` |
+| **Claude Code** | 视觉看图 + **`audition --json` 逐拍漏音/错音自纠闭环** | [harnesses/claude-code/](harnesses/claude-code/) | `band-tab-ai init-harness claude-code` |
+| **OpenAI Codex CLI** | 视觉看图 + **`audition --json` 逐拍漏音/错音自纠闭环** | [harnesses/codex/](harnesses/codex/) | `band-tab-ai init-harness codex` |
+| **DeepSeek Harness** | 视觉看图 + **`audition --json` 逐拍漏音/错音自纠闭环** + 镜像提示 | [harnesses/deepseek/](harnesses/deepseek/) | `band-tab-ai init-harness deepseek` |
+
+直接在 Claude Code / Codex / DeepSeek 中打开本仓库也通过根目录 [CLAUDE.md](CLAUDE.md) 与 [AGENTS.md](AGENTS.md) 零配置自动生效。
+
+---
+
 ## 🧪 运行单元测试
 
 无需 GPU 与模型权重，2 秒内完成核心编译器、指板门禁、声像剥离与合成残差审计全量自测：

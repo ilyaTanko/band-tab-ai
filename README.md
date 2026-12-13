@@ -110,9 +110,18 @@ band-tab-ai audit "./work/song/band_score.json" \
 
 ---
 
-## 🤖 Installing the Agent Skill
+## 🤖 Choose Your AI Harness (One-Command Setup)
 
-Copy `skills/band-tab-ai/` into your AI coding agent's skills directory (e.g. `~/.gemini/config/skills/band-tab-ai/` for Antigravity, or `.claude/skills/band-tab-ai/` for Claude Code), then ask:
+All harnesses share the exact same Python engine; pick the adapter tailored to your agent's native capabilities:
+
+| Harness | Capabilities Used | Adapter Pack | One-Line Install |
+| --- | --- | --- | --- |
+| **Antigravity (Gemini)** | Vision + **Native Audio** (`gemini-api` short-clip critique) + JSON Residual | [harnesses/antigravity/](harnesses/antigravity/) | `band-tab-ai init-harness antigravity` |
+| **Claude Code** | Vision (`Read` PNGs) + **`audition --json` Missing/Extra Residual Loop** | [harnesses/claude-code/](harnesses/claude-code/) | `band-tab-ai init-harness claude-code` |
+| **OpenAI Codex CLI** | Vision + **`audition --json` Missing/Extra Residual Loop** | [harnesses/codex/](harnesses/codex/) | `band-tab-ai init-harness codex` |
+| **DeepSeek Harness** | Vision + **`audition --json` Missing/Extra Residual Loop** + Mirror tips | [harnesses/deepseek/](harnesses/deepseek/) | `band-tab-ai init-harness deepseek` |
+
+Cloning this repo directly into Claude Code, Codex, or DeepSeek also works zero-config via the root [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md). Then simply ask:
 
 > *"Use band-tab-ai to transcribe `song.flac` into a playable native `.gp` band score."*
 

@@ -16,6 +16,7 @@ from .evaluator import evaluate_against_reference_gp, evaluate_self_audio_loop
 from .fretboard import detect_best_guitar_tuning, solve_track_fretboard, suggest_best_capo
 from .gp5_writer import write_band_gp5
 from .gp_writer import write_band_gp
+from .harness_setup import SUPPORTED_HARNESSES, install_harness_pack
 from .microscope import (
     audit_band_score,
     ensure_44k_wav,
@@ -131,6 +132,21 @@ def inspect_song(
         console.print("  • Skipped isolated drums extraction (use --drums with YourMT3+ checkpoint installed).")
 
 
+@app.command("init-harness")
+def init_harness(
+    harness: str = typer.Argument(..., help=f"Target AI Harness: {', '.join(SUPPORTED_HARNESSES)}"),
+    target_dir: Path = typer.Option(Path("."), "--target", "-t", help="Project or workspace directory to write harness skill/instructions into"),
+) -> None:
+    """Install a tailored Agent Skill & instruction pack for Antigravity, Claude Code, Codex, or DeepSeek Harness."""
+    if harness.strip().lower() not in SUPPORTED_HARNESSES:
+        console.print(f"[bold red]Unsupported harness:[/bold red] {harness}. Choose one of: {', '.join(SUPPORTED_HARNESSES)}")
+        raise typer.Exit(code=1)
+    written = install_harness_pack(harness, target_dir)
+    console.print(f"[bold green]Installed '{harness}' harness pack:[/bold green]")
+    for p in written:
+        console.print(f"  • {p}")
+
+
 @app.command("audition")
 def audition_score(
     band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
@@ -138,11 +154,12 @@ def audition_score(
     top_k: int = typer.Option(4, "--top-k", help="Number of highest-residual windows to export for A/B review"),
     window_bars: int = typer.Option(4, "--window-bars", help="Window size in bars for residual ranking"),
     bars: Optional[str] = typer.Option(None, "--bars", help="Optional explicit bar range to export A/B clip, e.g. '2-9'"),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON report (including Missing/Extra per-beat diagnostics)"),
 ) -> None:
     """
     Agent Self-Audition & Residual Critique: synthesize BandScore (zero external dependencies),
-    rank Top-K highest-mismatch bars against isolated stems, render residual_overview.png,
-    and export Stereo A/B (L=Original, R=Synth) + Sequential Orig->Synth clips for instant review.
+    rank Top-K highest-mismatch bars, output per-beat Missing/Extra note diagnostics, render
+    residual_overview.png, and export Stereo A/B (L=Original, R=Synth) + Sequential clips.
     """
     bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
     wdir = (work_dir or band_score_json.parent).resolve()
@@ -159,6 +176,10 @@ def audition_score(
         window_bars=window_bars,
         explicit_range=explicit_range,
     )
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return
+
     console.rule("[bold cyan]Agent Self-Audition & Spectral Residual Report[/bold cyan]")
     if report["mean_lead_exact_cqt_pct"] is not None:
         console.print(f"  • Mean Lead Synth vs Center Stem (Exact-Pitch CQT): [bold green]{report['mean_lead_exact_cqt_pct']}%[/bold green]")
@@ -168,13 +189,16 @@ def audition_score(
     if report["residual_overview_png"]:
         console.print(f"  • Residual Overview PNG: [green]{report['residual_overview_png']}[/green]")
     if report["ab_clips"]:
-        table = Table(title="Top Mismatch Windows (Exported A/B & Sequential Critique Clips)")
+        table = Table(title="Top Mismatch Windows (Exported A/B Clips & Missing/Extra Counts)")
         table.add_column("Bars")
         table.add_column("Residual", justify="right")
+        table.add_column("Missing / Extra", justify="right")
         table.add_column("Stereo A/B (L=Orig, R=Synth)")
-        table.add_column("Sequential (For Audio-LLM)")
         for c in report["ab_clips"]:
-            table.add_row(c["bars"], f"{c['mean_residual']:.3f}", Path(c["ab_stereo"]).name, Path(c["sequential_for_llm"]).name)
+            diag = report.get("bar_diagnostics", {}).get(c["bars"], {})
+            miss_n = len(diag.get("missing_in_score", []))
+            ext_n = len(diag.get("extra_or_wrong_in_score", []))
+            table.add_row(c["bars"], f"{c['mean_residual']:.3f}", f"{miss_n} / {ext_n}", Path(c["ab_stereo"]).name)
         console.print(table)
 
 

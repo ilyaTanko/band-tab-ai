@@ -7,6 +7,7 @@ import soundfile as sf
 from band_tab_ai.audition import run_audition, synthesize_track
 from band_tab_ai.fretboard import solve_track_fretboard
 from band_tab_ai.gp_writer import write_band_gp
+from band_tab_ai.harness_setup import SUPPORTED_HARNESSES, install_harness_pack
 from band_tab_ai.microscope import (
     audit_band_score,
     pan_subseparate_guitar,
@@ -263,3 +264,15 @@ def test_audition_synthesis_and_residual_ab_export(tmp_path: Path) -> None:
     assert len(rep["ab_clips"]) == 1
     assert Path(rep["ab_clips"][0]["ab_stereo"]).exists()
     assert Path(rep["ab_clips"][0]["sequential_for_llm"]).exists()
+    # Verify structured Missing/Extra per-beat diagnostics catch D4 missing & C5 wrong on Bar 2!
+    diag_b2 = rep["bar_diagnostics"]["B002_002"]
+    assert any(x["note"] == "D4" for x in diag_b2["missing_in_score"])
+    assert any(x["note"] == "C5" for x in diag_b2["extra_or_wrong_in_score"])
+
+
+def test_init_harness_installs_all_profiles(tmp_path: Path) -> None:
+    """Verify all 4 Harness adapter packs install cleanly with expected entry files."""
+    for h in SUPPORTED_HARNESSES:
+        out_files = install_harness_pack(h, tmp_path / h)
+        assert len(out_files) >= 1
+        assert all(p.exists() and p.stat().st_size > 100 for p in out_files)
