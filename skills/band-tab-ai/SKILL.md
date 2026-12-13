@@ -1,60 +1,55 @@
 ---
 name: band-tab-ai
-description: "Agent-native, playability-first J-Pop / J-Rock band score transcription workflow outputting native UTF-8 Guitar Pro (.gp) files. Combines two-stage separation (6-stem BS-RoFormer-SW + stereo guitar azimuth pan masking), full-guitar-range (E2-E5) Pure-Center Lead CQT spectrograms with pick-attack onset envelopes, isolated-stem YourMT3+ transcription, diatonic/clash audits, and cyan-box CQT visual overlay verification."
+description: "Agent-native J-Pop / J-Rock band score transcription engine outputting playable native UTF-8 Guitar Pro (.gp) files. Uses two-stage separation (6-stem BS-RoFormer-SW + stereo guitar azimuth split), 3-channel full-range (E2-E5) Pure-Lead CQT microscope with pick-attack onset envelopes, auto-extracted clean Drums, zero-dependency self-audition synthesis with bar-level spectral residual ranking (`audition`), and diatonic/clash/cyan-box hard-gate verification (`audit`)."
 ---
 
 # Band Tab AI — Agent-Native Band Score & Guitar Tab Workflow
 
-Use this skill to transcribe full-band J-Pop / J-Rock songs into **actually playable, native UTF-8 `.gp`** (Guitar Pro 7/8 & TuxGuitar compatible, zero CJK garbling) scores.
+Use this skill to transcribe J-Pop / J-Rock songs into **genuinely playable, native UTF-8 `.gp`** (Guitar Pro 7/8 & TuxGuitar compatible, zero CJK garbling) band scores.
+
+> **Core Philosophy**: End-to-end automated MIDI-to-tab models suffer from distortion overtone hallucinations and unplayable fingerings. Instead, **`band-tab-ai` acts as the AI Agent's eyes, ears, and rhythm section** — automating separation, beat tracking, drum transcription, bass root locking, and self-audition residual detection so the Agent focuses 100% of its musical reasoning on Lead & Rhythm Guitar.
 
 ## Prerequisites
 
-Install the package and download upstream model weights (~1.34 GB, one-time):
-
 ```bash
-band-tab-ai setup
+band-tab-ai setup   # Downloads BS-RoFormer-SW, beat_this, YourMT3+ (~1.34 GB) once
 ```
-
-> Environment variables (all optional):
-> - `BAND_TAB_AI_MODELS_DIR`: custom model cache directory (defaults to `./models` or `~/.cache/band-tab-ai/models`)
-> - `HF_ENDPOINT`: mirror URL for HuggingFace downloads if needed
-> - `GEMINI_API_CLI`: optional path to `gemini-api` CLI for short-clip native audio verification
 
 ---
 
-## Mode B (Recommended): Two-Stage Separation + Agent Spectrogram-Guided Precision Transcription
+## Standard 4-Step Agent Precision Workflow
 
-Use Mode B whenever the user wants a **human-playable, melodically accurate guitar & full-band `.gp` score** rather than noisy raw MIDI-to-tab output.
-
-### Step 1 — Run Two-Stage Separation & Pure-Lead Microscope
+### Step 1 — Two-Stage Separation, 3-Channel Microscope & Clean Drums
 
 ```bash
 band-tab-ai inspect "<path/to/song.flac>" --work-dir "./work/<song_name>"
 ```
 
-This single command automatically:
-1. Resamples Hi-Res audio (`96/192 kHz`) to `44.1 kHz 24-bit WAV`.
-2. Runs **6-stem `BS-Roformer-SW`** (`guitar / bass / drums / vocals / piano / other`) + **`beat_this`** variable-meter downbeat tracking.
-3. Scans **`piano.wav` & `other.wav`** RMS across 8-bar windows so you only add Keyboard/Synth Pad tracks where they genuinely exist.
-4. Performs **second-stage stereo azimuth separation** on `guitar.wav` (`guitar_hard_L.wav`, `guitar_center.wav`, `guitar_hard_R.wav`).
-5. Renders **full-guitar-range (`E2=40` – `E5=76`) Pure-Center Lead CQT spectrograms** (`max(0, CQT(Center) - 0.45*avg(L,R))`, 36 bins/oct) paired with a **Pick-Attack Onset Envelope**, plus `bass_roots.txt` and `pure_lead_ridges.txt`.
+Automatically performs:
+1. Hi-Res audio normalization (`44.1 kHz 24-bit WAV`).
+2. **6-stem `BS-RoFormer-SW`** (`guitar / bass / drums / vocals / piano / other`) + **`beat_this`** variable-meter bar grid + **`piano.wav` / `other.wav` presence scan** (never hallucinate absent keyboards).
+3. **Second-stage stereo guitar azimuth separation** (`guitar_hard_L`, `guitar_center`, `guitar_hard_R`) + per-8-bar pan profiler (auto-switches between single tall Center view and **3-panel L / C / R view** for dual-guitar counterpoint mixes!).
+4. **Full-guitar-range (`E2–E5`, 36 bins/oct)** subtracted Pure-Lead CQT PNGs + **Pick-Attack Onset Envelope** + `bass_roots.txt` + `pure_lead_ridges.txt`.
+5. **Ready-to-import `drums_clean.json`** directly from isolated `drums.wav` (quantized 16th-note GP7 drum hits).
 
-> Never crop spectrograms above `G3 (55)` — low guitar pedal tones (`C3–G3`) and continuous 8th-note attacks live right below `G3`!
+### Step 2 — Modular Guitar Transcription (Focus Brainpower on Lead & Rhythm!)
 
-### Step 2 — Visually Inspect & Cross-Check Every Instrument
-
-1. Read `microscope_pack/bass_roots.txt` and `microscope_pack/pure_lead_ridges.txt`, and visually inspect key section PNGs (`Intro`, `Verse`, `Pre-Chorus`, `Chorus`, `Solo`, `Bridge`, `Outro`).
-2. Cross-check ambiguous Lead sections and extract exact Drums / Bass / Synth notes by running `YourMT3+` directly on the **isolated stems** (`pan_stems/guitar_center.wav`, `stems/drums.wav`, `stems/bass.wav`, `stems/other.wav`), plus optional short-clip audio listening (`8–25s`) if an audio LLM is available.
-3. Author a clean structured `band_score.json` (using `band_tab_ai.schema.BandScore`):
-   - **Lead Guitar**: explicit comfortable `(string, fret)` inside a 4-5 fret box (`max_span <= 4`, `jump>6f < 1%`), matching exact 8th-note pick attacks and any low pedal tones.
-   - **Rhythm Guitar**: idiomatic power/triad/open voicings (`span <= 3f`), palm muting in verses, crisp brush directions, avoiding low-mid minor-2nd clashes against Lead (e.g., prefer clean `C / C5` over distorted `Cmaj7` when Lead emphasizes `C4`).
-   - **Electric Bass**: lock roots to `bass_roots.txt` (immune to neural dropout on loud sections), sync groove to Kick drum, include authentic passing notes at chord transitions.
-   - **Drums**: quantize & deduplicate isolated `drums.wav` hits on a 16th-note grid using standard GP7 drum MIDI numbers (`36/38/42/46/49/51` and toms).
+1. Read `microscope_pack/bass_roots.txt`, `microscope_pack/pure_lead_ridges.txt`, and `microscope_manifest.json` (`pan_profile` + `stem_presence`), and visually inspect key section PNGs (`Intro`, `Verse`, `Pre-Chorus`, `Chorus`, `Solo`, `Bridge`, `Outro`).
+2. For ambiguous passages (e.g., dense Guitar Solo or fast 8th-note pedal riffs), optionally cross-check with `YourMT3+` on the isolated `pan_stems/guitar_center.wav` (or L/R dominant stem) and short `8–20s` audio clips via an audio LLM.
+3. Author `./work/<song_name>/band_score.json`:
+   - **Lead Guitar**: transcribe modularly (nail the core Intro / Verse / Pre-Chorus / Chorus / Solo hooks first, then adapt repeat tails); lock explicit `(string, fret)` inside comfortable 4–5 fret boxes (`max_span <= 4f`, `jump>6f < 1%`), matching exact 8th-note pick attacks and low pedal tones visible below `G3`.
+   - **Rhythm Guitar**: lock chord roots to `bass_roots.txt`; use idiomatic power/triad/open voicings (`span <= 3f`), palm muting in verses, and avoid low-mid minor-2nd clashes against Lead (prefer `C/C5` over distorted `Cmaj7` when Lead emphasizes `C4`).
+   - **Electric Bass**: lock roots to `bass_roots.txt` + sync groove to Kick drum + add passing notes at chord transitions.
+   - **Drums**: directly import `drums_clean.json` from Step 1!
    - **Keyboard / Synth Pad**: include **only** in bars where `stem_presence` confirms real energy.
 
-### Step 3 — Compile Native `.gp` & Run Hard-Gate Audit
+### Step 3 — Self-Audition Residual Loop & Hard-Gate Audit (BEFORE Delivering!)
 
 ```bash
+# 1. Synthesize score & automatically find Top-K highest-mismatch bars!
+band-tab-ai audition "./work/<song_name>/band_score.json" --work-dir "./work/<song_name>"
+
+# 2. Compile native UTF-8 .gp & run diatonic / clash / cyan-box CQT audit
 band-tab-ai compile "./work/<song_name>/band_score.json" --out "./output/<song_name>.gp"
 band-tab-ai audit "./work/<song_name>/band_score.json" \
   --work-dir "./work/<song_name>" \
@@ -62,22 +57,15 @@ band-tab-ai audit "./work/<song_name>/band_score.json" \
   --gp "./output/<song_name>.gp"
 ```
 
-Verify all 4 hard gates before delivering:
-1. **Diatonic Audit**: eliminate stray harmonic overtone notes (`#4`, `#1`); keep only verified borrowed chords confirmed by `bass_roots.txt`.
-2. **Half-Step Clash Audit**: verify zero unintended low-mid `B3 vs C4` / `E vs F` mud between Rhythm and Lead.
-3. **Ergonomics**: `max_span <= 4f`, `wide_span_gt4_pct == 0.0%`, `big_jump_gt6_pct < 1.0%`.
-4. **Lead-Only Visual Overlay**: inspect `audit_overlays/*.png` to verify cyan note boxes sit dead-center on the orange melody blocks (target exact-pitch hit ratio `>= 85%`) and confirm `.gp` XML validation passes.
+**Mandatory self-critique checklist before handing the `.gp` to the user**:
+1. Inspect `audition/residual_overview.png` and review the **Top-K mismatch windows** (optionally feed `audition/seq_orig_then_synth_B*.mp3` to an audio LLM so you literally hear differences between the original guitar and your tab and fix them first!).
+2. **Diatonic Audit**: eliminate stray harmonic overtone notes (`#4`, `#1`); keep only verified borrowed chords confirmed by `bass_roots.txt`.
+3. **Half-Step Clash Audit**: verify zero unintended low-mid `B3 vs C4` / `E vs F` mud between Rhythm and Lead.
+4. **Cyan-Box Visual Overlay & XML Check**: inspect `audit_overlays/*.png` (target Lead exact-pitch hit `>= 85%`), confirm `max_span <= 4f` & `jump>6f < 1%`, and confirm `.gp` XML passes validation.
 
----
+### Step 4 — Deliver & Highlight 3 Key Spot-Check Bars
 
-## Mode A: Fast Automated GPU CLI (Full-Band Draft)
-
-```bash
-band-tab-ai run "<path/to/song.mp3>" --out "./output/<song_name>.gp" --title "<Title>" --artist "<Artist>"
-```
-
-Re-solve and recompile edited JSON in `< 1s`:
-
-```bash
-band-tab-ai recompile "./work/<song_name>/band_score.json" --out "./output/<song_name>_edited.gp"
-```
+When delivering the `.gp` file, give the user:
+- Clickable `.gp` path + track/key/BPM summary
+- Quality gate results (diatonic audit, Lead exact-pitch CQT %, residual overview)
+- **3 specific bars/sections** (e.g., Intro hook, Chorus 1, Guitar Solo) for quick 30-second play-along spot checking.

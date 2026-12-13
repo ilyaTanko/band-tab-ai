@@ -4,11 +4,13 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from band_tab_ai.audition import run_audition, synthesize_track
 from band_tab_ai.fretboard import solve_track_fretboard
 from band_tab_ai.gp_writer import write_band_gp
 from band_tab_ai.microscope import (
     audit_band_score,
     pan_subseparate_guitar,
+    scan_guitar_pan_profile,
     validate_gp_file,
 )
 from band_tab_ai.schema import (
@@ -195,3 +197,69 @@ def test_pan_subseparate_guitar_synthetic_stereo(tmp_path: Path) -> None:
     assert float(res["rms_L"]) > 0.1
     assert float(res["rms_C"]) > 0.1
     assert float(res["rms_R"]) > 0.1
+
+
+def test_3ch_pan_profile_detects_dual_lr_counterpoint() -> None:
+    """Verify 3-channel pan profiler distinguishes Dual L/R Counterpoint from Center Lead."""
+    sr = 22050
+    grid = _make_sample_grid(bpm=120.0, total_bars=2)
+    n = int(grid.bars[-1].end_sec * sr)
+    t = np.linspace(0, grid.bars[-1].end_sec, n, endpoint=False, dtype=np.float32)
+    yL = 0.5 * np.sin(2 * np.pi * 523.25 * t)  # Loud C5 on Hard-Left
+    yR = 0.45 * np.sin(2 * np.pi * 659.25 * t)  # Loud E5 on Hard-Right
+    yC = 0.05 * np.sin(2 * np.pi * 440.0 * t)   # Quiet Center
+    prof = scan_guitar_pan_profile(yL, yC, yR, sr, grid, bars_per_window=2)
+    assert len(prof) == 1
+    assert prof[0]["dual_lr_counterpoint"] is True
+    assert prof[0]["dominant"] == "L"
+
+
+def test_audition_synthesis_and_residual_ab_export(tmp_path: Path) -> None:
+    """Verify zero-dependency synthesizer & bar-level residual A/B exporter end-to-end."""
+    grid = _make_sample_grid(bpm=120.0, total_bars=2)
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=0.0, end_sec=0.5, pitch=64, velocity=96, bar=1, beat_pos=0.0, duration_beats=1.0, string=2, fret=5, vibrato=True),
+            NoteEvent(start_sec=0.5, end_sec=1.0, pitch=67, velocity=96, bar=1, beat_pos=1.0, duration_beats=1.0, string=2, fret=8),
+            NoteEvent(start_sec=2.0, end_sec=3.0, pitch=72, velocity=96, bar=2, beat_pos=0.0, duration_beats=2.0, string=1, fret=8),
+        ],
+    )
+    drums = TrackScore(
+        name="Drums",
+        role="drums",
+        midi_program=0,
+        is_percussion=True,
+        tuning=[],
+        notes=[
+            NoteEvent(start_sec=0.0, end_sec=0.2, pitch=36, velocity=100, bar=1, beat_pos=0.0, duration_beats=0.5),
+            NoteEvent(start_sec=0.5, end_sec=0.7, pitch=38, velocity=100, bar=1, beat_pos=1.0, duration_beats=0.5),
+        ],
+    )
+    score = BandScore(title="Audition Test", artist="Test", source_audio="x.wav", grid=grid, sections=[], tracks=[lead, drums])
+
+    # Create synthetic "original" center stem matching Bar 1 (E4, G4) but differing on Bar 2 (D4 instead of C5)
+    sr = 22050
+    wdir = tmp_path / "work"
+    (wdir / "pan_stems").mkdir(parents=True)
+    (wdir / "stems").mkdir(parents=True)
+    ref_lead = synthesize_track(lead, total_sec=4.0, sr=sr)
+    # Perturb bar 2 so Bar 2 clearly has higher residual than Bar 1!
+    t2 = np.linspace(0, 2.0, 2 * sr, endpoint=False, dtype=np.float32)
+    ref_lead[2 * sr : 4 * sr] = 0.25 * np.sin(2 * np.pi * 293.66 * t2)  # D4 instead of C5
+    sf.write(str(wdir / "pan_stems" / "guitar_center.wav"), ref_lead, sr)
+    sf.write(str(wdir / "stems" / "guitar.wav"), np.stack([ref_lead, ref_lead], axis=1), sr)
+
+    rep = run_audition(score, work_dir=wdir, top_k_windows=1, window_bars=1, sr=sr)
+    assert Path(rep["synth_files"]["lead"]).exists()
+    assert Path(rep["synth_files"]["full_band"]).exists()
+    assert rep["residual_overview_png"] and Path(rep["residual_overview_png"]).exists()
+    assert len(rep["top_mismatch_windows"]) == 1
+    # Bar 2 (perturbed) MUST rank as the highest-residual bar!
+    assert rep["top_mismatch_windows"][0]["bar_start"] == 2
+    assert len(rep["ab_clips"]) == 1
+    assert Path(rep["ab_clips"][0]["ab_stereo"]).exists()
+    assert Path(rep["ab_clips"][0]["sequential_for_llm"]).exists()

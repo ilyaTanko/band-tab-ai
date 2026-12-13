@@ -1,0 +1,424 @@
+"""
+V6 Agent Self-Audition & Bar-Level Spectral Residual Engine (`band-tab-ai audition`):
+Zero external synth dependencies (pure NumPy/SciPy Karplus-Strong plucked-string guitar/bass
++ synthesized rock drumkit + warm pad), enabling any AI Agent to:
+1. Render its transcribed BandScore into crisp audio (`synth_lead.wav`, `synth_guitars.wav`, `synth_full.wav`)
+2. Compute bar-by-bar spectral residual against the isolated original stems (`guitar_center.wav` & `guitar.wav`)
+3. Automatically pinpoint the Top-K highest-mismatch bars/windows (catching missed notes, sparse rhythm,
+   wrong octaves, or clashes BEFORE handing the .gp file to the human guitarist!)
+4. Export stereo A/B clips (Left ear = Original stem, Right ear = Agent synth) + sequential Orig-then-Synth
+   MP3 clips ready for human spot-checking or multimodal audio-LLM self-critique.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import librosa
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import soundfile as sf
+
+from .microscope import _cqt_semitone_36bpo
+from .schema import BandScore, NoteEvent, TrackScore
+
+
+def _midi_to_hz(midi_pitch: int) -> float:
+    return float(440.0 * (2.0 ** ((midi_pitch - 69) / 12.0)))
+
+
+def _synth_plucked_note(
+    freq: float,
+    dur_sec: float,
+    sr: int = 22050,
+    velocity: int = 96,
+    overdrive: float = 1.8,
+    palm_mute: bool = False,
+    vibrato: bool = False,
+    bend_semitones: float = 0.0,
+) -> np.ndarray:
+    """
+    Fast, musical plucked-string electric guitar/bass synthesizer (hybrid Karplus-Strong + harmonic envelope).
+    Produces crisp pick attacks & realistic guitar overtones for both human auditioning and CQT comparison.
+    """
+    n_samples = max(64, int(round(dur_sec * sr)))
+    t = np.arange(n_samples, dtype=np.float32) / float(sr)
+
+    # Pitch modulation (vibrato / bend)
+    inst_freq = np.full(n_samples, freq, dtype=np.float32)
+    if bend_semitones > 0.05:
+        ramp = np.clip(t / max(0.08, min(0.22, dur_sec * 0.45)), 0.0, 1.0)
+        inst_freq *= (2.0 ** ((bend_semitones * ramp) / 12.0)).astype(np.float32)
+    if vibrato and dur_sec >= 0.25:
+        vib_env = np.clip((t - 0.08) / 0.12, 0.0, 1.0)
+        inst_freq *= (1.0 + 0.012 * vib_env * np.sin(2.0 * np.pi * 5.6 * t)).astype(np.float32)
+
+    phase = 2.0 * np.pi * np.cumsum(inst_freq) / float(sr)
+
+    # Plucked-string harmonic recipe (bright electric guitar fundamental + 2nd/3rd/4th harmonics)
+    decay_rate = 14.0 if palm_mute else (2.4 if freq < 200.0 else 3.2)
+    env = (1.0 - np.exp(-t / 0.004)) * np.exp(-t * decay_rate)
+    # Crisp release tail to prevent clicks
+    rel = min(int(0.015 * sr), n_samples // 4)
+    if rel > 1:
+        env[-rel:] *= np.linspace(1.0, 0.0, rel, dtype=np.float32)
+
+    if palm_mute:
+        sig = 0.78 * np.sin(phase) + 0.28 * np.sin(2.0 * phase)
+    else:
+        sig = (
+            0.65 * np.sin(phase)
+            + 0.36 * np.sin(2.0 * phase) * np.exp(-t * 1.4)
+            + 0.18 * np.sin(3.0 * phase) * np.exp(-t * 2.5)
+            + 0.09 * np.sin(4.0 * phase) * np.exp(-t * 4.0)
+        )
+
+    # Pick-attack transient burst (first 8 ms)
+    atk_n = min(int(0.008 * sr), n_samples)
+    if atk_n > 4:
+        rng = np.random.default_rng(int(freq * 100) + n_samples)
+        burst = rng.standard_normal(atk_n).astype(np.float32) * np.linspace(0.25, 0.0, atk_n, dtype=np.float32)
+        sig[:atk_n] += burst
+
+    sig = sig * env
+    if overdrive > 1.0:
+        sig = np.tanh(sig * overdrive) / np.tanh(overdrive)
+
+    gain = (max(20, min(127, velocity)) / 127.0) * 0.32
+    return (sig * gain).astype(np.float32)
+
+
+def _synth_drum_hit(pitch: int, sr: int = 22050, velocity: int = 100) -> np.ndarray:
+    """Lightweight percussive synthesis for Kick (36), Snare (38), Hi-Hat (42/46), Cymbals (49/51), Toms."""
+    rng = np.random.default_rng(pitch * 13 + velocity)
+    gain = (max(20, min(127, velocity)) / 127.0) * 0.35
+    if pitch in (35, 36):  # Kick
+        n = int(0.18 * sr)
+        t = np.arange(n, dtype=np.float32) / sr
+        f = 135.0 * np.exp(-t * 26.0) + 46.0
+        sig = np.sin(2.0 * np.pi * np.cumsum(f) / sr) * np.exp(-t * 14.0)
+        return (sig * gain * 1.25).astype(np.float32)
+    if pitch in (37, 38, 40):  # Snare
+        n = int(0.16 * sr)
+        t = np.arange(n, dtype=np.float32) / sr
+        body = np.sin(2.0 * np.pi * 190.0 * t) * np.exp(-t * 24.0)
+        noise = rng.standard_normal(n).astype(np.float32) * np.exp(-t * 18.0)
+        return ((0.45 * body + 0.55 * noise) * gain).astype(np.float32)
+    if pitch in (42, 44):  # Closed HH
+        n = int(0.06 * sr)
+        t = np.arange(n, dtype=np.float32) / sr
+        noise = rng.standard_normal(n).astype(np.float32)
+        noise = np.diff(noise, prepend=0.0)
+        return (noise * np.exp(-t * 55.0) * gain * 0.45).astype(np.float32)
+    if pitch in (46, 49, 51, 52, 53, 57):  # Open HH / Ride / Crash
+        dur = 0.45 if pitch in (49, 57) else 0.22
+        n = int(dur * sr)
+        t = np.arange(n, dtype=np.float32) / sr
+        noise = np.diff(rng.standard_normal(n).astype(np.float32), prepend=0.0)
+        return (noise * np.exp(-t * (6.0 if pitch in (49, 57) else 13.0)) * gain * 0.42).astype(np.float32)
+    # Toms
+    tom_f = {41: 85.0, 43: 98.0, 45: 118.0, 47: 140.0, 48: 165.0, 50: 195.0}.get(pitch, 120.0)
+    n = int(0.22 * sr)
+    t = np.arange(n, dtype=np.float32) / sr
+    f = tom_f * (1.0 + 0.35 * np.exp(-t * 18.0))
+    return (np.sin(2.0 * np.pi * np.cumsum(f) / sr) * np.exp(-t * 11.0) * gain * 0.9).astype(np.float32)
+
+
+def synthesize_track(track: TrackScore, total_sec: float, sr: int = 22050) -> np.ndarray:
+    """Render a single TrackScore into a mono float32 waveform."""
+    buf = np.zeros(int(round((total_sec + 1.5) * sr)), dtype=np.float32)
+    if not track.notes:
+        return buf
+
+    if track.is_percussion:
+        for n in track.notes:
+            s0 = max(0, int(round(n.start_sec * sr)))
+            hit = _synth_drum_hit(n.pitch, sr=sr, velocity=n.velocity)
+            s1 = min(len(buf), s0 + len(hit))
+            if s1 > s0:
+                buf[s0:s1] += hit[: s1 - s0]
+        return buf
+
+    role = track.role
+    overdrive = 2.0 if role == "lead_guitar" else (2.2 if role == "rhythm_guitar" else (1.2 if role == "bass" else 1.0))
+
+    for n in track.notes:
+        s0 = max(0, int(round(n.start_sec * sr)))
+        dur = max(0.06, (n.end_sec - n.start_sec) if n.end_sec > n.start_sec else 0.25)
+        if n.let_ring:
+            dur = max(dur, 0.85)
+        freq = _midi_to_hz(n.pitch)
+        if role == "keyboard":
+            # Smooth warm pad tone
+            n_sam = max(64, int(round(dur * sr)))
+            t = np.arange(n_sam, dtype=np.float32) / sr
+            env = np.minimum(1.0, t / 0.12) * np.minimum(1.0, (dur - t) / 0.12)
+            env = np.clip(env, 0.0, 1.0)
+            tone = (0.7 * np.sin(2 * np.pi * freq * t) + 0.25 * np.sin(4 * np.pi * freq * t)) * env * (n.velocity / 127.0) * 0.18
+        else:
+            tone = _synth_plucked_note(
+                freq=freq,
+                dur_sec=dur,
+                sr=sr,
+                velocity=n.velocity,
+                overdrive=overdrive,
+                palm_mute=n.palm_mute,
+                vibrato=n.vibrato,
+                bend_semitones=n.bend_semitones if n.bend else 0.0,
+            )
+        s1 = min(len(buf), s0 + len(tone))
+        if s1 > s0:
+            buf[s0:s1] += tone[: s1 - s0]
+
+    peak = float(np.max(np.abs(buf)))
+    if peak > 0.92:
+        buf *= 0.92 / peak
+    return buf
+
+
+def _try_export_mp3(wav_path: Path, mp3_path: Path) -> Path | None:
+    if not shutil.which("ffmpeg"):
+        return None
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav_path), "-b:a", "192k", str(mp3_path)]
+    try:
+        subprocess.run(cmd, check=True, timeout=30)
+        return mp3_path
+    except Exception:
+        return None
+
+
+def _bar_cqt_similarity(
+    orig_sig: np.ndarray,
+    synth_sig: np.ndarray,
+    sr: int,
+    score: BandScore,
+    fmin_midi: int = 40,
+    fmax_midi: int = 76,
+) -> list[dict]:
+    """Compute per-bar exact-pitch CQT cosine similarity & residual score between original stem and synth."""
+    n_semi = fmax_midi - fmin_midi + 1
+    hop = 256
+    C_orig = _cqt_semitone_36bpo(orig_sig, sr, fmin_midi, n_semi, hop)
+    C_syn = _cqt_semitone_36bpo(synth_sig, sr, fmin_midi, n_semi, hop)
+    n_frames = min(C_orig.shape[1], C_syn.shape[1])
+    C_orig, C_syn = C_orig[:, :n_frames], C_syn[:, :n_frames]
+    times = librosa.frames_to_time(np.arange(n_frames), sr=sr, hop_length=hop)
+
+    results = []
+    for bm in score.grid.bars:
+        idx = np.where((times >= bm.start_sec) & (times < bm.end_sec))[0]
+        if not len(idx):
+            results.append({"bar": bm.bar_num, "cosine": 0.0, "residual": 1.0, "orig_energy": 0.0})
+            continue
+        vo = C_orig[:, idx]
+        vs = C_syn[:, idx]
+        orig_e = float(np.sqrt(np.mean(vo ** 2)))
+        # Frame-averaged normalized cosine across the bar (exact pitch, NOT octave-collapsed chroma!)
+        fo = vo.reshape(-1)
+        fs = vs.reshape(-1)
+        denom = float(np.linalg.norm(fo) * np.linalg.norm(fs))
+        cos = float(np.dot(fo, fs) / denom) if denom > 1e-6 else (1.0 if orig_e < 0.05 else 0.0)
+        results.append({
+            "bar": bm.bar_num,
+            "start_sec": bm.start_sec,
+            "end_sec": bm.end_sec,
+            "cosine": round(cos, 4),
+            "residual": round(1.0 - cos, 4),
+            "orig_energy": round(orig_e, 4),
+        })
+    return results
+
+
+def run_audition(
+    score: BandScore,
+    work_dir: str | Path,
+    out_dir: str | Path | None = None,
+    top_k_windows: int = 4,
+    window_bars: int = 4,
+    explicit_range: tuple[int, int] | None = None,
+    sr: int = 22050,
+) -> dict:
+    """
+    Synthesize BandScore, compute bar-by-bar exact-pitch CQT residuals against isolated stems,
+    plot residual_overview.png, and export Stereo A/B (L=Original, R=Synth) + Sequential MP3 clips
+    for the Top-K highest-residual windows so the Agent or guitarist can instantly spot errors!
+    """
+    work = Path(work_dir).resolve()
+    out = Path(out_dir or (work / "audition")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    total_sec = score.grid.bars[-1].end_sec if score.grid.bars else 10.0
+
+    # 1. Synthesize Lead, Guitars (Lead+Rhythm), and Full Band
+    lead_track = next((t for t in score.tracks if t.role == "lead_guitar"), None)
+    rhy_track = next((t for t in score.tracks if t.role == "rhythm_guitar"), None)
+
+    y_lead = synthesize_track(lead_track, total_sec, sr) if lead_track else np.zeros(int((total_sec + 1.5) * sr), dtype=np.float32)
+    y_rhy = synthesize_track(rhy_track, total_sec, sr) if rhy_track else np.zeros_like(y_lead)
+
+    y_guitars = y_lead * 0.95 + y_rhy * 0.70
+    if np.max(np.abs(y_guitars)) > 0.92:
+        y_guitars *= 0.92 / float(np.max(np.abs(y_guitars)))
+
+    y_full = y_guitars.copy()
+    for t in score.tracks:
+        if t.role not in ("lead_guitar", "rhythm_guitar"):
+            wt = 0.75 if t.role == "bass" else (0.65 if t.is_percussion else 0.55)
+            y_full += synthesize_track(t, total_sec, sr) * wt
+    if np.max(np.abs(y_full)) > 0.92:
+        y_full *= 0.92 / float(np.max(np.abs(y_full)))
+
+    p_lead = out / "synth_lead.wav"
+    p_guitars = out / "synth_guitars.wav"
+    p_full = out / "synth_full.wav"
+    sf.write(str(p_lead), y_lead, sr)
+    sf.write(str(p_guitars), y_guitars, sr)
+    sf.write(str(p_full), y_full, sr)
+
+    # 2. Load isolated original stems for bar-by-bar exact-pitch CQT residual comparison
+    stems_dir = work / "stems"
+    pan_dir = work / "pan_stems"
+    guitar_wav = stems_dir / "guitar.wav"
+    center_wav = pan_dir / "guitar_center.wav"
+
+    bar_lead_stats: list[dict] = []
+    bar_guitar_stats: list[dict] = []
+    orig_lead_ref: np.ndarray | None = None
+    orig_guitar_ref: np.ndarray | None = None
+
+    if center_wav.exists():
+        yc, src = sf.read(str(center_wav), always_2d=True)
+        orig_lead_ref = librosa.resample(np.mean(yc, axis=1).astype(np.float32), orig_sr=src, target_sr=sr) if src != sr else np.mean(yc, axis=1).astype(np.float32)
+        bar_lead_stats = _bar_cqt_similarity(orig_lead_ref, y_lead, sr, score, fmin_midi=40, fmax_midi=76)
+
+    if guitar_wav.exists():
+        yg, srg = sf.read(str(guitar_wav), always_2d=True)
+        orig_guitar_ref = librosa.resample(np.mean(yg, axis=1).astype(np.float32), orig_sr=srg, target_sr=sr) if srg != sr else np.mean(yg, axis=1).astype(np.float32)
+        bar_guitar_stats = _bar_cqt_similarity(orig_guitar_ref, y_guitars, sr, score, fmin_midi=40, fmax_midi=76)
+
+    # 3. Rank Top-K highest-residual active windows (skip silent/fadeout bars where orig_energy is tiny)
+    active_stats = bar_lead_stats or bar_guitar_stats
+    top_windows: list[dict] = []
+    if active_stats:
+        energies = [b["orig_energy"] for b in active_stats]
+        e_thresh = max(0.05, float(np.percentile(energies, 20)))
+        win_candidates = []
+        n_bars = len(active_stats)
+        for i in range(0, n_bars, window_bars):
+            chunk = active_stats[i : min(n_bars, i + window_bars)]
+            mean_e = float(np.mean([c["orig_energy"] for c in chunk]))
+            if mean_e < e_thresh:
+                continue
+            mean_cos = float(np.mean([c["cosine"] for c in chunk]))
+            win_candidates.append({
+                "bar_start": chunk[0]["bar"],
+                "bar_end": chunk[-1]["bar"],
+                "start_sec": chunk[0]["start_sec"],
+                "end_sec": chunk[-1]["end_sec"],
+                "mean_cosine": round(mean_cos, 4),
+                "mean_residual": round(1.0 - mean_cos, 4),
+            })
+        win_candidates.sort(key=lambda x: x["mean_residual"], reverse=True)
+        top_windows = win_candidates[:top_k_windows]
+
+    if explicit_range:
+        b0, b1 = max(1, explicit_range[0]), min(len(score.grid.bars), explicit_range[1])
+        top_windows.insert(0, {
+            "bar_start": b0,
+            "bar_end": b1,
+            "start_sec": score.grid.bars[b0 - 1].start_sec,
+            "end_sec": score.grid.bars[b1 - 1].end_sec,
+            "mean_cosine": 0.0,
+            "mean_residual": 0.0,
+            "explicit": True,
+        })
+
+    # 4. Export Stereo A/B (L=Original, R=Synth) & Sequential Orig->Synth clips for Top-K windows
+    ref_audio = orig_lead_ref if orig_lead_ref is not None else orig_guitar_ref
+    syn_audio = y_lead if orig_lead_ref is not None else y_guitars
+    ab_clips: list[dict] = []
+    if ref_audio is not None:
+        for w in top_windows:
+            s0 = max(0, int(w["start_sec"] * sr))
+            s1 = min(min(len(ref_audio), len(syn_audio)), int(w["end_sec"] * sr))
+            if s1 - s0 < sr // 2:
+                continue
+            seg_o = ref_audio[s0:s1].copy()
+            seg_s = syn_audio[s0:s1].copy()
+            # Peak-match both channels to -2 dB for effortless A/B listening
+            if np.max(np.abs(seg_o)) > 1e-4:
+                seg_o *= 0.80 / float(np.max(np.abs(seg_o)))
+            if np.max(np.abs(seg_s)) > 1e-4:
+                seg_s *= 0.80 / float(np.max(np.abs(seg_s)))
+
+            tag = f"B{w['bar_start']:03d}_{w['bar_end']:03d}"
+            ab_wav = out / f"ab_Lorig_Rsynth_{tag}.wav"
+            sf.write(str(ab_wav), np.stack([seg_o, seg_s], axis=1), sr)
+            ab_mp3 = _try_export_mp3(ab_wav, out / f"ab_Lorig_Rsynth_{tag}.mp3")
+
+            # Sequential clip (Original -> 0.4s silence -> Synth) ideal for multimodal audio LLM critique!
+            gap = np.zeros(int(0.4 * sr), dtype=np.float32)
+            seq_wav = out / f"seq_orig_then_synth_{tag}.wav"
+            sf.write(str(seq_wav), np.concatenate([seg_o, gap, seg_s]), sr)
+            seq_mp3 = _try_export_mp3(seq_wav, out / f"seq_orig_then_synth_{tag}.mp3")
+
+            ab_clips.append({
+                "bars": tag,
+                "mean_residual": w["mean_residual"],
+                "ab_stereo": str(ab_mp3 or ab_wav),
+                "sequential_for_llm": str(seq_mp3 or seq_wav),
+            })
+
+    # 5. Plot Residual Overview PNG
+    overview_png = None
+    if bar_lead_stats or bar_guitar_stats:
+        fig, ax = plt.subplots(1, 1, figsize=(16, 4.5))
+        if bar_lead_stats:
+            bx = [x["bar"] for x in bar_lead_stats]
+            by = [x["cosine"] * 100.0 for x in bar_lead_stats]
+            ax.plot(bx, by, label="Lead Synth vs Center Stem (Exact-Pitch CQT %)", color="cyan", linewidth=1.8)
+        if bar_guitar_stats:
+            bx = [x["bar"] for x in bar_guitar_stats]
+            by = [x["cosine"] * 100.0 for x in bar_guitar_stats]
+            ax.plot(bx, by, label="Lead+Rhythm Synth vs Guitar Stem (Exact-Pitch CQT %)", color="orange", linewidth=1.5, alpha=0.85)
+        for w in top_windows:
+            if not w.get("explicit"):
+                ax.axvspan(w["bar_start"] - 0.5, w["bar_end"] + 0.5, color="red", alpha=0.16)
+        ax.set_facecolor("#111318")
+        fig.patch.set_facecolor("#111318")
+        ax.tick_params(colors="white")
+        ax.xaxis.label.set_color("white")
+        ax.yaxis.label.set_color("white")
+        ax.title.set_color("white")
+        ax.set_ylim(0, 100)
+        ax.set_xlabel("Bar Number")
+        ax.set_ylabel("Exact-Pitch CQT Alignment (%)")
+        ax.set_title("Audition Residual Overview (Red Bands = Top Mismatch Windows to Review)")
+        ax.grid(alpha=0.2, color="white")
+        ax.legend(facecolor="#1b1f27", edgecolor="gray", labelcolor="white")
+        fig.tight_layout()
+        overview_png = str(out / "residual_overview.png")
+        fig.savefig(overview_png, dpi=150)
+        plt.close(fig)
+
+    mean_lead_cos = round(float(np.mean([b["cosine"] for b in bar_lead_stats])) * 100.0, 1) if bar_lead_stats else None
+    mean_guitar_cos = round(float(np.mean([b["cosine"] for b in bar_guitar_stats])) * 100.0, 1) if bar_guitar_stats else None
+
+    report = {
+        "synth_files": {
+            "lead": str(p_lead),
+            "guitars": str(p_guitars),
+            "full_band": str(p_full),
+        },
+        "mean_lead_exact_cqt_pct": mean_lead_cos,
+        "mean_guitars_exact_cqt_pct": mean_guitar_cos,
+        "top_mismatch_windows": top_windows,
+        "ab_clips": ab_clips,
+        "residual_overview_png": overview_png,
+    }
+    (out / "audition_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return report

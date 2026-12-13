@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import soundfile as sf
 
-from .schema import BandScore, BeatGrid
+from .schema import BandScore, BeatGrid, NoteEvent, TrackScore, save_json
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 MAJOR_INTERVALS = {0, 2, 4, 5, 7, 9, 11}
@@ -149,16 +149,150 @@ def _cqt_semitone_36bpo(sig: np.ndarray, sr: int, fmin_midi: int, n_semi: int, h
     return C.reshape(n_semi, 3, -1).max(axis=1).astype(np.float32)
 
 
+def scan_guitar_pan_profile(
+    yL: np.ndarray,
+    yC: np.ndarray,
+    yR: np.ndarray,
+    sr: int,
+    grid: BeatGrid,
+    bars_per_window: int = 8,
+) -> list[dict]:
+    """
+    Scan high-frequency (>=300 Hz) energy across Hard-L, Center, and Hard-R per 8-bar window.
+    Detects whether Lead guitar sits in Center OR splits across Hard-L / Hard-R (dual-guitar counterpoint).
+    """
+    profile = []
+    for b0 in range(1, grid.total_bars + 1, bars_per_window):
+        b1 = min(grid.total_bars, b0 + bars_per_window - 1)
+        s0 = max(0, int(grid.bars[b0 - 1].start_sec * sr))
+        s1 = min(len(yC), int(grid.bars[b1 - 1].end_sec * sr))
+        if s1 - s0 < 2048:
+            continue
+
+        def hi_rms(sig: np.ndarray) -> float:
+            S = np.abs(librosa.stft(sig[s0:s1], n_fft=2048, hop_length=512))
+            f = librosa.fft_frequencies(sr=sr, n_fft=2048)
+            return float(np.sqrt(np.mean(S[f >= 300.0] ** 2)))
+
+        eL, eC, eR = hi_rms(yL), hi_rms(yC), hi_rms(yR)
+        dom = "C" if (eC >= eL and eC >= eR) else ("L" if eL >= eR else "R")
+        dual_lr = (max(eL, eR) > 1.15 * max(eC, 1e-6)) and (min(eL, eR) > 0.55 * max(eL, eR))
+        profile.append({
+            "bar_start": b0,
+            "bar_end": b1,
+            "hi_rms_L": round(eL, 3),
+            "hi_rms_C": round(eC, 3),
+            "hi_rms_R": round(eR, 3),
+            "dominant": dom,
+            "dual_lr_counterpoint": dual_lr,
+        })
+    return profile
+
+
+def extract_clean_drums_track(
+    drums_wav: str | Path,
+    grid: BeatGrid,
+    out_json: str | Path,
+    checkpoint_path: str | Path,
+    force: bool = False,
+) -> TrackScore:
+    """
+    Run YourMT3+ directly on isolated drums.wav, map to valid GP7/TuxGuitar drum MIDI pitches,
+    deduplicate & quantize cleanly onto a 16th-note bar grid, and save as a ready-to-import TrackScore JSON.
+    """
+    out_p = Path(out_json).resolve()
+    if out_p.exists() and not force:
+        return TrackScore.model_validate_json(out_p.read_text(encoding="utf-8"))
+
+    import mt3_infer
+    import pretty_midi
+    from .transcribe import GM_DRUM_CLEAN_MAP
+
+    valid_gp_drums = {36, 37, 38, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57}
+    y, sr = sf.read(str(drums_wav), always_2d=True)
+    mono = np.mean(y, axis=1).astype(np.float32)
+    pk = float(np.max(np.abs(mono)))
+    if pk > 1e-4:
+        mono *= 0.88 / pk
+    y16 = librosa.resample(mono, orig_sr=sr, target_sr=16000)
+
+    model = mt3_infer.load_model("yourmt3", checkpoint_path=str(checkpoint_path), device="cuda", auto_download=False)
+    mf = model.transcribe(y16, sr=16000)
+    tmp_mid = out_p.with_suffix(".mid")
+    mf.save(str(tmp_mid))
+    pm = pretty_midi.PrettyMIDI(str(tmp_mid))
+
+    seen: set[tuple[int, int, int]] = set()
+    drum_notes: list[NoteEvent] = []
+    bars = grid.bars
+    total_bars = len(bars)
+
+    for inst in pm.instruments:
+        for n in inst.notes:
+            p = GM_DRUM_CLEAN_MAP.get(n.pitch, n.pitch)
+            if p not in valid_gp_drums:
+                continue
+            bar_found = None
+            beat_q = 0.0
+            for bm in bars:
+                if bm.start_sec - 0.045 <= n.start < bm.end_sec - 0.025:
+                    bar_found = bm.bar_num
+                    rel = (n.start - bm.start_sec) / max(0.1, bm.end_sec - bm.start_sec)
+                    slot = int(round(rel * 16))
+                    if slot >= 16:
+                        if bar_found < total_bars:
+                            bar_found += 1
+                            slot = 0
+                        else:
+                            slot = 15
+                    slot = max(0, min(15, slot))
+                    beat_q = slot / 4.0
+                    break
+            if bar_found is None:
+                continue
+            key = (bar_found, int(round(beat_q * 4)), p)
+            if key in seen:
+                continue
+            seen.add(key)
+            bm_ref = bars[bar_found - 1]
+            t0 = round(bm_ref.start_sec + beat_q * ((bm_ref.end_sec - bm_ref.start_sec) / 4.0), 4)
+            drum_notes.append(
+                NoteEvent(
+                    start_sec=t0,
+                    end_sec=round(t0 + 0.15, 4),
+                    pitch=p,
+                    velocity=min(110, max(72, int(n.velocity))),
+                    bar=bar_found,
+                    beat_pos=beat_q,
+                    duration_beats=0.5,
+                )
+            )
+    drum_notes.sort(key=lambda e: (e.bar or 0, e.beat_pos or 0.0, e.pitch))
+    track = TrackScore(
+        name="Drums",
+        role="drums",
+        midi_program=0,
+        is_percussion=True,
+        tuning=[],
+        pan=8,
+        notes=drum_notes,
+    )
+    save_json(track, out_p)
+    return track
+
+
 def render_pure_lead_pack(
     work_dir: str | Path,
     bars_per_image: int = 8,
     fmin_midi: int = 40,  # Full guitar range E2 (40) .. E5 (76) so low pedal tones are never clipped!
     fmax_midi: int = 76,
+    channels: str = "auto",  # "auto" (adaptive C vs 3-channel L/C/R), "all" (always 3-panel L/C/R), or "center"
     out_dir: str | Path | None = None,
 ) -> dict:
     """
-    Render full-guitar-range Pure-Center Lead CQT spectrograms + Pick-Attack Onset Envelope
+    Render full-guitar-range (E2-E5) subtracted Pure-Lead CQT spectrograms + Pick-Attack Onset Envelope
     + synchronized Bass root & per-8th-note Pure-Lead ridge text tables for Agent visual transcription.
+    Supports both Center-Lead mixes and Dual L/R Counterpoint mixes automatically!
     """
     work = Path(work_dir).resolve()
     grid = BeatGrid.model_validate_json((work / "beat_grid.json").read_text(encoding="utf-8"))
@@ -174,6 +308,9 @@ def render_pure_lead_pack(
     yR, _ = sf.read(str(pan_info["hard_R"]))
     yb, srb = sf.read(str(stems_dir / "bass.wav"), always_2d=True)
     yb_mono = np.mean(yb, axis=1).astype(np.float32)
+
+    pan_profile = scan_guitar_pan_profile(yL, yC, yR, sr, grid, bars_per_window=bars_per_image)
+    pan_by_start = {p["bar_start"]: p for p in pan_profile}
 
     # Half-bar Bass root table (E1=28..D#3=51)
     Cb = np.abs(librosa.cqt(yb_mono, sr=srb, hop_length=512, fmin=librosa.midi_to_hz(28), n_bins=24, bins_per_octave=12))
@@ -193,7 +330,16 @@ def render_pure_lead_pack(
     n_semi = fmax_midi - fmin_midi + 1
     hop = 256
     pngs: list[str] = []
-    ridge_lines = [f"# Pure-Center Lead Ridges (Full Guitar Range {midi_to_name(fmin_midi)}..{midi_to_name(fmax_midi)})"]
+    ridge_lines = [f"# Pure-Lead Ridges (Full Guitar Range {midi_to_name(fmin_midi)}..{midi_to_name(fmax_midi)})"]
+
+    def _fund_salience(mat: np.ndarray) -> np.ndarray:
+        f = mat.copy()
+        for i in range(n_semi):
+            if i + 12 < n_semi:
+                f[i] += 0.35 * mat[i + 12]
+        for i in range(12, n_semi):
+            f[i] = np.maximum(0.0, f[i] - 0.50 * mat[i - 12])
+        return f
 
     for b0 in range(1, grid.total_bars + 1, bars_per_image):
         b1 = min(grid.total_bars, b0 + bars_per_image - 1)
@@ -206,37 +352,55 @@ def render_pure_lead_pack(
         CL = _cqt_semitone_36bpo(yL[s0:s1], sr, fmin_midi, n_semi, hop)
         CR = _cqt_semitone_36bpo(yR[s0:s1], sr, fmin_midi, n_semi, hop)
         CC = _cqt_semitone_36bpo(yC[s0:s1], sr, fmin_midi, n_semi, hop)
-        C_lead = np.maximum(0.0, CC - 0.45 * (0.5 * (CL + CR)))
 
-        # Fundamental salience (boost octave harmonics, suppress 2nd harmonic ghost)
-        C_fund = C_lead.copy()
-        for i in range(n_semi):
-            if i + 12 < n_semi:
-                C_fund[i] += 0.35 * C_lead[i + 12]
-        for i in range(12, n_semi):
-            C_fund[i] = np.maximum(0.0, C_fund[i] - 0.50 * C_lead[i - 12])
+        C_pure_C = np.maximum(0.0, CC - 0.45 * (0.5 * (CL + CR)))
+        C_pure_L = np.maximum(0.0, CL - 0.45 * (0.5 * (CC + CR)))
+        C_pure_R = np.maximum(0.0, CR - 0.45 * (0.5 * (CC + CL)))
 
-        times = librosa.frames_to_time(np.arange(C_lead.shape[1]), sr=sr, hop_length=hop) + t0
-        oenv = librosa.onset.onset_strength(y=yC[s0:s1], sr=sr, hop_length=hop)
+        F_C = _fund_salience(C_pure_C)
+        F_L = _fund_salience(C_pure_L)
+        F_R = _fund_salience(C_pure_R)
+
+        times = librosa.frames_to_time(np.arange(C_pure_C.shape[1]), sr=sr, hop_length=hop) + t0
+        pmeta = pan_by_start.get(b0, {"dominant": "C", "dual_lr_counterpoint": False})
+        use_3panel = (channels == "all") or (channels == "auto" and (pmeta["dual_lr_counterpoint"] or pmeta["dominant"] != "C"))
+
+        if use_3panel:
+            fig, axes = plt.subplots(4, 1, figsize=(18, 15.5), gridspec_kw={"height_ratios": [3.2, 3.2, 3.2, 1.1]}, sharex=True)
+            specs = [
+                (axes[0], C_pure_L, f"Pure HARD-LEFT Guitar ({midi_to_name(fmin_midi)}–{midi_to_name(fmax_midi)})"),
+                (axes[1], C_pure_C, f"Pure CENTER Guitar ({midi_to_name(fmin_midi)}–{midi_to_name(fmax_midi)})"),
+                (axes[2], C_pure_R, f"Pure HARD-RIGHT Guitar ({midi_to_name(fmin_midi)}–{midi_to_name(fmax_midi)})"),
+            ]
+            onset_sig = yL[s0:s1] if pmeta["dominant"] == "L" else (yR[s0:s1] if pmeta["dominant"] == "R" else yC[s0:s1])
+            onset_ax = axes[3]
+            png_path = out / f"pure_3ch_B{b0:03d}_{b1:03d}.png"
+        else:
+            fig, axes = plt.subplots(2, 1, figsize=(18, 9.5), gridspec_kw={"height_ratios": [4.2, 1]}, sharex=True)
+            specs = [(axes[0], C_pure_C, f"Pure-Center Lead Guitar CQT ({midi_to_name(fmin_midi)}–{midi_to_name(fmax_midi)}): Bars {b0}..{b1}")]
+            onset_sig = yC[s0:s1]
+            onset_ax = axes[1]
+            png_path = out / f"pure_lead_B{b0:03d}_{b1:03d}.png"
+
+        for ax, mat, ttl in specs:
+            db = librosa.amplitude_to_db(mat + 1e-6, ref=max(float(np.max(mat)), 0.25))
+            ax.imshow(
+                db, origin="lower", aspect="auto", cmap="inferno", vmin=-28, vmax=0,
+                extent=[times[0], times[-1], fmin_midi - 0.5, fmax_midi + 0.5],
+            )
+            ax.set_yticks(range(fmin_midi, fmax_midi + 1, 1))
+            ax.set_yticklabels(
+                [f"{midi_to_name(m)} ({m})" if m % 12 in MAJOR_INTERVALS else "" for m in range(fmin_midi, fmax_midi + 1)],
+                fontsize=7.2,
+            )
+            ax.grid(axis="y", color="cyan", alpha=0.20, linewidth=0.45)
+            ax.set_title(ttl, fontsize=11, fontweight="bold")
+
+        oenv = librosa.onset.onset_strength(y=onset_sig, sr=sr, hop_length=hop)
         ot = librosa.frames_to_time(np.arange(len(oenv)), sr=sr, hop_length=hop) + t0
-
-        fig, axes = plt.subplots(2, 1, figsize=(18, 9.5), gridspec_kw={"height_ratios": [4.2, 1]}, sharex=True)
-        db = librosa.amplitude_to_db(C_lead + 1e-6, ref=max(float(np.max(C_lead)), 0.25))
-        axes[0].imshow(
-            db, origin="lower", aspect="auto", cmap="inferno", vmin=-28, vmax=0,
-            extent=[times[0], times[-1], fmin_midi - 0.5, fmax_midi + 0.5],
-        )
-        axes[0].set_yticks(range(fmin_midi, fmax_midi + 1, 1))
-        axes[0].set_yticklabels(
-            [f"{midi_to_name(m)} ({m})" if m % 12 in MAJOR_INTERVALS else "" for m in range(fmin_midi, fmax_midi + 1)],
-            fontsize=7.5,
-        )
-        axes[0].grid(axis="y", color="cyan", alpha=0.20, linewidth=0.45)
-        axes[0].set_title(f"Pure-Center Lead Guitar CQT ({midi_to_name(fmin_midi)}–{midi_to_name(fmax_midi)}): Bars {b0}..{b1}", fontsize=12, fontweight="bold")
-
-        axes[1].plot(ot, oenv, color="orange", linewidth=1.1)
-        axes[1].set_title("Pick-Attack Onset Envelope (Center Guitar)", fontsize=9.5)
-        axes[1].set_xlabel("Time (sec)")
+        onset_ax.plot(ot, oenv, color="orange", linewidth=1.1)
+        onset_ax.set_title(f"Pick-Attack Onset Envelope (Dominant={pmeta['dominant']})", fontsize=9.5)
+        onset_ax.set_xlabel("Time (sec)")
 
         for ax in axes:
             for b in range(b0, b1 + 1):
@@ -250,25 +414,26 @@ def render_pure_lead_pack(
                                linewidth=0.55 if k % 2 == 0 else 0.30, linestyle="--", alpha=0.45)
 
         fig.tight_layout()
-        png_path = out / f"pure_lead_B{b0:03d}_{b1:03d}.png"
         fig.savefig(png_path, dpi=150)
         plt.close(fig)
         pngs.append(str(png_path))
 
+        ridge_lines.append(f"\n=== Bars {b0}..{b1} (Dominant={pmeta['dominant']}, DualLR={pmeta['dual_lr_counterpoint']}) ===")
         for b in range(b0, b1 + 1):
             bm = grid.bars[b - 1]
             bd = (bm.end_sec - bm.start_sec) / 8.0
-            cells = []
-            for e in range(8):
-                ws, we = bm.start_sec + e * bd, bm.start_sec + (e + 1) * bd
-                idx = np.where((times >= ws) & (times < we))[0]
-                if not len(idx):
-                    cells.append(".")
-                    continue
-                v = np.mean(C_fund[:, idx], axis=1)
-                mx = float(np.max(v))
-                cells.append("." if mx < 0.25 else f"{midi_to_name(fmin_midi + int(np.argmax(v)))}({mx:.1f})")
-            ridge_lines.append(f"B{b:3d}: " + " | ".join(f"{c:8s}" for c in cells))
+            for ch_lbl, F_mat in ([("L", F_L), ("C", F_C), ("R", F_R)] if use_3panel else [("C", F_C)]):
+                cells = []
+                for e in range(8):
+                    ws, we = bm.start_sec + e * bd, bm.start_sec + (e + 1) * bd
+                    idx = np.where((times >= ws) & (times < we))[0]
+                    if not len(idx):
+                        cells.append(".")
+                        continue
+                    v = np.mean(F_mat[:, idx], axis=1)
+                    mx = float(np.max(v))
+                    cells.append("." if mx < 0.25 else f"{midi_to_name(fmin_midi + int(np.argmax(v)))}({mx:.1f})")
+                ridge_lines.append(f"B{b:3d} {ch_lbl}: " + " | ".join(f"{c:8s}" for c in cells))
 
     ridge_txt = out / "pure_lead_ridges.txt"
     ridge_txt.write_text("\n".join(ridge_lines), encoding="utf-8")
@@ -276,6 +441,7 @@ def render_pure_lead_pack(
     stem_presence = scan_stem_presence(stems_dir, grid)
     return {
         "pan_info": {k: str(v) if isinstance(v, Path) else v for k, v in pan_info.items()},
+        "pan_profile": pan_profile,
         "stem_presence": stem_presence,
         "bass_roots_txt": str(bass_txt),
         "pure_lead_ridges_txt": str(ridge_txt),

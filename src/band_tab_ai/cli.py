@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from .articulation import detect_lead_expressive_techniques, rearticulate_rhythm_strums
+from .audition import run_audition
 from .evaluator import evaluate_against_reference_gp, evaluate_self_audio_loop
 from .fretboard import detect_best_guitar_tuning, solve_track_fretboard, suggest_best_capo
 from .gp5_writer import write_band_gp5
@@ -18,6 +19,7 @@ from .gp_writer import write_band_gp
 from .microscope import (
     audit_band_score,
     ensure_44k_wav,
+    extract_clean_drums_track,
     render_pure_lead_pack,
     validate_gp_file,
 )
@@ -35,7 +37,7 @@ from .techniques import analyze_guitar_techniques_with_gemini
 from .transcribe import estimate_beat_grid, transcribe_all_stems
 
 app = typer.Typer(
-    help="band-tab-ai V5: Agent-Native, Playability-First J-Pop / J-Rock Band Score Transcriber (.gp / .gp5)"
+    help="band-tab-ai v0.6: Agent-Native J-Pop / J-Rock Band Score Transcriber (.gp) with 3-Channel Microscope & Self-Audition Residual Loop"
 )
 console = Console()
 
@@ -61,18 +63,20 @@ def inspect_song(
     audio: Path = typer.Argument(..., exists=True, help="Input song audio (.flac/.wav/.mp3/.ogg)"),
     work_dir: Optional[Path] = typer.Option(None, "--work-dir", "-w", help="Output workspace for stems, beat grid & pure-lead CQT pack"),
     bars_per_image: int = typer.Option(8, "--bars-per-image", help="Bars rendered per pure-lead CQT PNG"),
+    channels: str = typer.Option("auto", "--channels", help="Microscope channels: auto (adaptive Center vs 3-ch L/C/R), all, or center"),
+    extract_drums: bool = typer.Option(True, "--drums/--no-drums", help="Auto-extract clean quantized GP7 Drums track (drums_clean.json) from isolated drums.wav"),
     bpm: Optional[float] = typer.Option(None, "--bpm", help="Optional fixed BPM override"),
     force: bool = typer.Option(False, "--force", help="Force rerun cached separation & beat grid"),
 ) -> None:
     """
-    V5 Agent Mode Step 1-2: Two-stage separation (6-stem BS-RoFormer + stereo guitar pan masking),
-    beat_this bar grid, stem presence scan, and full-guitar-range (E2-E5) Pure-Center Lead CQT pack.
+    Agent Mode Step 1-2: Two-stage separation (6-stem BS-RoFormer + stereo guitar azimuth split),
+    beat_this grid, stem presence scan, 3-channel full-range (E2-E5) CQT microscope & clean Drums track.
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     work = (work_dir or get_default_work_dir(audio.stem)).resolve()
     work.mkdir(parents=True, exist_ok=True)
 
-    console.rule("[bold cyan]1/3 Audio Normalization (44.1 kHz 24-bit WAV) & 6-Stem BS-RoFormer[/bold cyan]")
+    console.rule("[bold cyan]1/4 Audio Normalization (44.1 kHz 24-bit WAV) & 6-Stem BS-RoFormer[/bold cyan]")
     wav_44k = ensure_44k_wav(audio, work / f"{audio.stem}_44k.wav")
     sep = separate_song(
         input_audio=wav_44k,
@@ -86,7 +90,7 @@ def inspect_song(
         f"Dual Guitar: [bold]{sep.guitar_stereo.dual_guitar_detected}[/bold]"
     )
 
-    console.rule("[bold cyan]2/3 Variable-Meter Beat Grid (beat_this)[/bold cyan]")
+    console.rule("[bold cyan]2/4 Variable-Meter Beat Grid (beat_this)[/bold cyan]")
     grid_path = work / "beat_grid.json"
     if grid_path.exists() and not force:
         from .schema import BeatGrid
@@ -101,8 +105,8 @@ def inspect_song(
         save_json(grid, grid_path)
     console.print(f"Grid: [bold green]{grid.bpm} BPM[/bold green] | {grid.total_bars} bars | first_db={grid.first_downbeat_sec}s")
 
-    console.rule("[bold cyan]3/3 Second-Stage Guitar Pan Split & Full-Range (E2-E5) Pure-Lead Microscope[/bold cyan]")
-    pack = render_pure_lead_pack(work_dir=work, bars_per_image=bars_per_image)
+    console.rule("[bold cyan]3/4 Second-Stage Guitar Pan Split & 3-Channel Full-Range (E2-E5) Microscope[/bold cyan]")
+    pack = render_pure_lead_pack(work_dir=work, bars_per_image=bars_per_image, channels=channels)
     (work / "microscope_manifest.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
 
     console.print(f"  • Pan RMS (L / C / R): [cyan]{pack['pan_info']['rms_L']} / {pack['pan_info']['rms_C']} / {pack['pan_info']['rms_R']}[/cyan]")
@@ -111,6 +115,67 @@ def inspect_song(
     console.print(f"  • Pure-Lead CQT PNGs ({pack['png_count']}): [green]{work / 'microscope_pack'}[/green]")
     console.print(f"  • Bass Roots Table: [green]{pack['bass_roots_txt']}[/green]")
     console.print(f"  • Pure-Lead Ridges: [green]{pack['pure_lead_ridges_txt']}[/green]")
+
+    console.rule("[bold cyan]4/4 Isolated Drums Clean Track Extraction[/bold cyan]")
+    yourmt3_ckpt = get_yourmt3_ckpt()
+    if extract_drums and yourmt3_ckpt.exists():
+        drums_track = extract_clean_drums_track(
+            drums_wav=Path(sep.stems["drums"]),
+            grid=grid,
+            out_json=work / "drums_clean.json",
+            checkpoint_path=yourmt3_ckpt,
+            force=force,
+        )
+        console.print(f"  • Ready-to-import Drums track: [bold green]{work / 'drums_clean.json'}[/bold green] ({len(drums_track.notes)} clean hits)")
+    else:
+        console.print("  • Skipped isolated drums extraction (use --drums with YourMT3+ checkpoint installed).")
+
+
+@app.command("audition")
+def audition_score(
+    band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
+    work_dir: Optional[Path] = typer.Option(None, "--work-dir", "-w", help="Workspace containing stems/ and pan_stems/"),
+    top_k: int = typer.Option(4, "--top-k", help="Number of highest-residual windows to export for A/B review"),
+    window_bars: int = typer.Option(4, "--window-bars", help="Window size in bars for residual ranking"),
+    bars: Optional[str] = typer.Option(None, "--bars", help="Optional explicit bar range to export A/B clip, e.g. '2-9'"),
+) -> None:
+    """
+    Agent Self-Audition & Residual Critique: synthesize BandScore (zero external dependencies),
+    rank Top-K highest-mismatch bars against isolated stems, render residual_overview.png,
+    and export Stereo A/B (L=Original, R=Synth) + Sequential Orig->Synth clips for instant review.
+    """
+    bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
+    wdir = (work_dir or band_score_json.parent).resolve()
+
+    explicit_range = None
+    if bars and "-" in bars:
+        parts = bars.split("-", 1)
+        explicit_range = (int(parts[0].strip()), int(parts[1].strip()))
+
+    report = run_audition(
+        score=bs,
+        work_dir=wdir,
+        top_k_windows=top_k,
+        window_bars=window_bars,
+        explicit_range=explicit_range,
+    )
+    console.rule("[bold cyan]Agent Self-Audition & Spectral Residual Report[/bold cyan]")
+    if report["mean_lead_exact_cqt_pct"] is not None:
+        console.print(f"  • Mean Lead Synth vs Center Stem (Exact-Pitch CQT): [bold green]{report['mean_lead_exact_cqt_pct']}%[/bold green]")
+    if report["mean_guitars_exact_cqt_pct"] is not None:
+        console.print(f"  • Mean Guitars Synth vs Guitar Stem (Exact-Pitch CQT): [cyan]{report['mean_guitars_exact_cqt_pct']}%[/cyan]")
+    console.print(f"  • Synthesized WAVs: [green]{wdir / 'audition'}[/green]")
+    if report["residual_overview_png"]:
+        console.print(f"  • Residual Overview PNG: [green]{report['residual_overview_png']}[/green]")
+    if report["ab_clips"]:
+        table = Table(title="Top Mismatch Windows (Exported A/B & Sequential Critique Clips)")
+        table.add_column("Bars")
+        table.add_column("Residual", justify="right")
+        table.add_column("Stereo A/B (L=Orig, R=Synth)")
+        table.add_column("Sequential (For Audio-LLM)")
+        for c in report["ab_clips"]:
+            table.add_row(c["bars"], f"{c['mean_residual']:.3f}", Path(c["ab_stereo"]).name, Path(c["sequential_for_llm"]).name)
+        console.print(table)
 
 
 @app.command("audit")
@@ -210,7 +275,7 @@ def run_pipeline(
     reference_gp: Optional[Path] = typer.Option(None, "--ref-gp", help="Optional reference .gp file for accuracy benchmark"),
     force: bool = typer.Option(False, "--force", help="Force rerun all cached stages"),
 ) -> None:
-    """Run automated GPU pipeline outputting native UTF-8 Guitar Pro (.gp) or .gp5 score with hard playability bounds."""
+    """Optional automated draft baseline (for quick Drums/Bass/rough reference; Agent Mode `inspect` + `audition` + `audit` is strongly recommended for playable Guitar tabs)."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
     song_stem = audio.stem
