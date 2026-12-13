@@ -1,57 +1,70 @@
 # 🎸 band-tab-ai
 
-**Agent-Native J-Pop / J-Rock Band Score Transcriber — Native UTF-8 Guitar Pro (`.gp`) Output**
+**The Acoustic Microscope, Biomechanical Left-Hand Engine & Quality Gate for AI Band-Score Transcription — Native UTF-8 Guitar Pro (`.gp`) Output**
 
 [English](README.md) | [简体中文](README_ZH.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Version: v0.8.0](https://img.shields.io/badge/Version-v0.8.0-blueviolet.svg)](pyproject.toml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-green.svg)](pyproject.toml)
 [![Format: Guitar Pro 7/8 (.gp)](https://img.shields.io/badge/Output-Native%20.gp%20(GPIF)-orange.svg)](src/band_tab_ai/gp_writer.py)
 
-End-to-end automated MIDI-to-tab neural models consistently fail real guitarists: distorted power-chord harmonics masquerade as melodies, fingerings stretch across `fret 2 + fret 19`, `.gp5` garbles Chinese/Japanese titles, and loud rhythm chords mask wrong lead notes in coarse evaluations.
-
-**`band-tab-ai`** takes a fundamentally different **Agent-Native** approach: it gives multimodal AI coding agents (Antigravity, Claude Code, Codex, etc.) **surgical eyes, ears, and a rhythm section** — automating two-stage stem separation, 3-channel full-range (`E2–E5`) pure-lead spectrograms, isolated-stem drum extraction, zero-dependency **self-audition synthesis & bar-level residual ranking**, diatonic/clash audits, and native UTF-8 `.gp` compilation — so the Agent focuses 100% of its musical reasoning on writing **genuinely playable Lead & Rhythm Guitar tabs**.
+> **Core Positioning**: `band-tab-ai` does not compete with frontier multimodal LLMs at one-shot guessing — it **equips any frontier AI Agent with surgical acoustic tools, a biomechanical fretboard solver, and a hard verification gate**, turning rough 30-second demo drafts into **full-length (100+ bar), 5-track, genuinely playable native `.gp` J-Pop / J-Rock band scores** even on obscure or brand-new songs.
 
 ---
 
-## ✨ Why Agent-Native Beats Raw Automated Transcription
+## 🤔 Why `band-tab-ai` When Frontier Multimodal LLMs Can One-Shot Tabs?
 
-- **Two-Stage Separation + 3-Channel Full-Range (`E2–E5`) Microscope (`inspect`)**:
-  - **Stage 1**: `BS-RoFormer-SW` splits the song into 6 clean stems (`guitar / bass / drums / vocals / piano / other`), `beat_this` builds the variable-meter bar grid, `piano.wav` / `other.wav` are scanned to avoid hallucinating absent keyboards, and `drums_clean.json` is automatically extracted from isolated `drums.wav`.
-  - **Stage 2**: Stereo `guitar.wav` is split via STFT azimuth masking into `Hard-Left / Center / Hard-Right`, automatically detecting **Center Lead** vs **Dual L/R Counterpoint** per 8-bar window and rendering subtracted Pure-Lead CQT spectrograms across the **full guitar range (`E2–E5`, 36 bins/octave)** with a synchronized **Pick-Attack Onset Envelope** (so low pedal tones and continuous 8th-note grooves are never missed!).
-- **Zero-Dependency Self-Audition & Spectral Residual Critique (`audition`)**:
-  - Built-in pure-NumPy Karplus-Strong plucked-string guitar/bass/drum synthesizer (no FluidSynth or SoundFont downloads needed!).
-  - Renders `synth_lead.wav`, `synth_guitars.wav`, and `synth_full.wav`, computes **bar-by-bar exact-pitch CQT residuals** against the isolated original stems, plots `residual_overview.png`, and automatically exports **Stereo A/B (`L=Original, R=Synth`)** + **Sequential (`Orig → Synth`)** clips for the Top-K highest-mismatch windows so the Agent (or guitarist) catches errors *before* delivering the `.gp` file.
-- **Hard-Gate Quality Audit (`audit`)**:
-  - **Diatonic Key Purity Audit** (catches stray overtone `#4`/`#1` ghosts while keeping bass-verified borrowed chords)
-  - **Lead-vs-Rhythm Half-Step Clash Audit** (eliminates low-mid minor-2nd mud such as distorted `B3` vs `C4`)
-  - **Lead-Only Exact-Pitch CQT Cyan-Box Visual Overlays** + **Native `.gp` XML Structural Validation**
-- **Native UTF-8 `.gp` (GPIF) Compiler (`gp_writer.py`)**: Works directly in **TuxGuitar 1.6+** and **Guitar Pro 7/8** with zero CJK garbling, supporting bends, slides, vibrato, palm mutes, let-ring, brush up/down, bass, drums, and synth/keyboard tracks.
-- **Bundled Agent Skill (`skills/band-tab-ai/SKILL.md`)**: Drop straight into Antigravity, Claude Code, or Codex.
+Frontier multimodal models are impressive on 15–30s clean excerpts or famous songs they memorized during pretraining. On **full-length, dense dual-distortion J-Rock tracks** meant for real Guitar Pro / TuxGuitar practice, raw one-shot prompting hits 4 physical walls:
+
+| Dimension | Raw Polyphonic MIDI-to-Tab | One-Shot Multimodal LLM Prompt | **Frontier LLM + `band-tab-ai v0.8`** |
+| --- | --- | --- | --- |
+| **Distortion Wall & Dual Guitars** | Harmonics hallucinated as chords/melodies | Mix masking hides low pedals, L/R counterpoint & 16th fills | **2-stage separation (6-stem BS-RoFormer + L/C/R azimuth split) + dynamic Lead channel binding + `[!VB]` vocal-bleed alerts** |
+| **Full-Song Consistency** | Fragmented rhythms | Drifts after ~30 bars; copy-pastes Choruses missing fills | **Click-check grid sanity audio + section-diff scanner + on-demand 16th/triplet `zoom` microscope** |
+| **J-Rock Chromaticism & Modulations** | Cannot tell ghosts from borrowed chords | Easily confused by distortion 5th overtones vs real accidentals | **HMM dynamic `key_map` + passing/secondary-dominant/borrowed-chord whitelist + `+12/+19st` harmonic ghost check** |
+| **Guitar Articulation** | Flat quantized MIDI | Mostly bare pitch/rhythm without expressive details | **Acoustic `articulate` detector (auto-merges split bends, tags Pre-bends, Slides, H/P, Vibrato, Palm Mute, Dead Notes)** |
+| **Human Left-Hand Playability** | Impossible `fret 2 + fret 19` stretches | Spatial hallucinations & physically impossible rapid hand jumps | **Zero-Drop biomechanical engine (648mm fret geometry + 4-finger/barre + millisecond shift feasibility + same-string H/P & slide lock)** |
+| **Verification & Format** | No loop; `.gp5` garbles CJK | Blind delivery with unknown errors | **Zero-dependency expressive `audition` (Missing/Extra/Onset F1 + A/B clips) + configurable `gate` + native UTF-8 `.gp`** |
+
+**The stronger the underlying model becomes, the higher the ceiling with `band-tab-ai`** — just as stronger coding models still rely on compilers, debuggers, linters, and test suites.
 
 ---
 
-## 🏗️ Agent-Native Closed-Loop Architecture
+## 🏗️ v0.8 Agent-Native 6-Tool Closed-Loop Architecture
 
 ```mermaid
 flowchart LR
-    A[Input Audio<br/>.flac / .wav / .mp3] --> B[band-tab-ai inspect<br/>BS-RoFormer 6-Stem + beat_this]
-    B --> C[3-Channel L/C/R Azimuth Split<br/>Full-Range E2-E5 CQT + Onsets]
-    B --> D[Auto Clean Drums JSON<br/>+ Bass Roots + Stem Scan]
-    C --> E[AI Agent Musical Reasoning<br/>Lead + Rhythm Fretboard Box]
-    D --> E
-    E --> F[band-tab-ai audition<br/>Synth + Bar Residual Top-K + A/B Clips]
-    F -- Self-correct weak bars --> E
-    F --> G[band-tab-ai audit<br/>Diatonic + Clash + Cyan-Box CQT]
-    G --> H[band-tab-ai compile<br/>Native UTF-8 .gp GP7/8 & TuxGuitar]
+    A[Input Audio<br/>.flac / .wav / .mp3] --> B[1. inspect<br/>6-Stem BS-RoFormer + Dynamic Pan + HMM key_map<br/>Click-Check + Bleed/Diff Scan + Clean Drums]
+    B --> C[2. AI Agent Transcription<br/>On-demand 16th/triplet zoom for solos & chromatic runs]
+    C --> D[3. articulate<br/>Acoustic Bend Merger / Pre-bend / Slide / H-P / PM / Dead Note]
+    D --> E[4. fingering<br/>Zero-Drop 648mm Geometry + 4-Finger Barre + ms Shift Check]
+    E --> F[5. audition + audit<br/>Missing/Extra/Onset F1 + J-Rock Harmony Whitelist]
+    F --> G{6. gate Quality Gate}
+    G -- FAIL fix_list loop --> C
+    G -- PASS --> H[compile Native UTF-8 .gp<br/>GP7/8 & TuxGuitar Ready]
 ```
 
-| Dimension | Raw Polyphonic MIDI-to-Tab | `band-tab-ai` Agent Workflow (`inspect` → `audition` → `audit`) |
-| --- | --- | --- |
-| Output Format | `.gp5` (CJK garbling common) | **Native UTF-8 `.gp` (GP7/8 & TuxGuitar)** |
-| Max Chord Fret Span | `10–19` frets (unplayable) | **`<= 2–4` frets (ergonomic box-locked)** |
-| Guitar Separation | Mixed distortion bleed | **Two-stage L/C/R azimuth subtraction + full `E2–E5` CQT + Onsets** |
-| Pre-Delivery Verification | None | **Self-Audition Residual Top-K + Diatonic + Clash + Cyan-Box CQT (`86–95%`)** |
+---
+
+## ✨ What's New & Core Capabilities (v0.8)
+
+1. **Acoustic Radar & 16th-Note Microscope (`inspect` + `zoom`)**:
+   - **2-Stage Separation + Dynamic Lead Channel Binding**: `BS-RoFormer-SW` 6-stem separation + stereo azimuth split (`Hard-Left / Center / Hard-Right`) automatically binds `recommended_lead_channel` across all downstream tools (no hardcoded center assumption!).
+   - **HMM Dynamic `key_map.json` + Tuning/Capo Hints**: Tracks real J-Rock modulations (`+1st` / `+2st` final chorus lifts, relative/parallel shifts) without flipping on 1-bar borrowed chords.
+   - **Anti-Failure Sensors**: Exports `click_check` metronome audio for beat-grid verification, flags `[!VB]` vocal-bleed bars, runs a **section self-similarity diff scanner** to stop blind Chorus copy-pasting, and extracts clean 16th-note `drums_clean.json`.
+   - **Continuous F0 Overlay + On-Demand `zoom`**: Overlays continuous sub-semitone F0 curves & pick-attack flux on full-range `E2–E5` CQT PNGs; run `band-tab-ai zoom --bars 59-62 --subdiv 16` (or `12` for triplets) for 2–4 bar close-up PNGs & tables.
+2. **End-to-End Guitar Techniques (`articulate` + `gp_writer`)**:
+   - Inspects isolated stems at transcribed windows to detect/merge **Bends, Pre-bends, Bend-Releases, Slides, Hammer-Ons / Pull-Offs, Vibrato, Palm Mutes, and Dead Notes (X)**.
+   - 24 ticks/quarter native UTF-8 `.gp` (GPIF) compiler emits **`HopoOrigin / HopoDestination`, Pre-bends, Natural/Pinch/Artificial Harmonics, Triplets (`<PrimaryTuplet>`), 32nd notes, Cross-bar Ties, dynamic per-bar `<Key>` signatures**, and **faithful rests** by default.
+3. **Zero-Drop Biomechanical Fretboard Engine (`fingering`)**:
+   - **Zero silent note drops**: separates pitch accuracy from fingering ergonomics; reports unplayable beats with concrete tuning/Capo/split suggestions instead of silently deleting notes.
+   - **Physical left-hand simulation**: models real **648mm guitar scale fret spacing (mm)**, **4-finger + 5–6 string barre & mini-barre assignment**, **J-Rock high-fret + open-string pedals**, **millisecond hand-shift feasibility**, and **same-string locking** for H/P and shift/legato slides.
+4. **J-Rock Smart Harmony Audit (`audit`)**:
+   - Evaluates Lead notes against each bar's **local key**, whitelisting legitimate **chromatic passing/neighbor tones, secondary dominants (`V/x`), modal-interchange borrowed chords (`iv`, `bVI`, `bVII`, `bIII`), and chromatic line clichés** while catching `+12 / +19st` distortion harmonic ghosts and truly simultaneous minor-2nd Lead/Rhythm clashes.
+5. **Zero-Dependency Expressive Self-Audition (`audition`)**:
+   - Pure-NumPy plucked-string synthesizer renders bends/releases/pre-bends, slide-ins, legato H/P soft attacks, palm mutes, dead notes, harmonics, and overdrive — outputting Top-K residual bars, per-beat `missing_in_score` / `extra_or_wrong_in_score` JSON, anti-Goodhart **Missing% / Extra% / Onset F1%** metrics, and Stereo A/B + Sequential MP3 clips.
+6. **Configurable Hard Acceptance Gate (`gate`)**:
+   - Enforces **P0 blockers** (GPIF XML integrity, zero unplayable voicings, feasible millisecond shifts, valid technique physics, zero unexplained ghosts, zero simultaneous clashes) plus tunable **P1 metrics** (`GateThresholds`, overridable via `--config` / `--warn-only`), producing a deterministic `PASS / FAIL` exit code and bar-by-bar `fix_list`.
 
 ---
 
@@ -109,7 +122,7 @@ band-tab-ai gate "./work/song/band_score.json" --work-dir "./work/song"
 band-tab-ai compile "./work/song/band_score.json" --out "./output/song.gp"
 ```
 
-*(An optional `band-tab-ai run` command is also included for quick rough multi-track drafts, though the Agent-Native loop above is strongly recommended for playable guitar scores.)*
+*(An optional `band-tab-ai run` command is also included for quick rough multi-track drafts, though the Agent-Native 6-tool loop above is strongly recommended for playable guitar scores.)*
 
 ---
 
@@ -119,10 +132,10 @@ All harnesses share the exact same Python engine; pick the adapter tailored to y
 
 | Harness | Capabilities Used | Adapter Pack | One-Line Install |
 | --- | --- | --- | --- |
-| **Antigravity (Gemini)** | Vision + **Native Audio** (`gemini-api` short-clip critique) + JSON Residual | [harnesses/antigravity/](harnesses/antigravity/) | `band-tab-ai init-harness antigravity` |
-| **Claude Code** | Vision (`Read` PNGs) + **`audition --json` Missing/Extra Residual Loop** | [harnesses/claude-code/](harnesses/claude-code/) | `band-tab-ai init-harness claude-code` |
-| **OpenAI Codex CLI** | Vision + **`audition --json` Missing/Extra Residual Loop** | [harnesses/codex/](harnesses/codex/) | `band-tab-ai init-harness codex` |
-| **DeepSeek Harness** | Vision + **`audition --json` Missing/Extra Residual Loop** + Mirror tips | [harnesses/deepseek/](harnesses/deepseek/) | `band-tab-ai init-harness deepseek` |
+| **Antigravity (Gemini)** | Vision + **Native Audio** (`gemini-api` short-clip critique) + 6-Tool & Gate Loop | [harnesses/antigravity/](harnesses/antigravity/) | `band-tab-ai init-harness antigravity` |
+| **Claude Code** | Vision (`Read` PNGs) + **`zoom` / `audition --json` / `gate` Self-Correction Loop** | [harnesses/claude-code/](harnesses/claude-code/) | `band-tab-ai init-harness claude-code` |
+| **OpenAI Codex CLI** | Vision + **`zoom` / `audition --json` / `gate` Self-Correction Loop** | [harnesses/codex/](harnesses/codex/) | `band-tab-ai init-harness codex` |
+| **DeepSeek Harness** | Vision + **`zoom` / `audition --json` / `gate` Self-Correction Loop** + Mirror tips | [harnesses/deepseek/](harnesses/deepseek/) | `band-tab-ai init-harness deepseek` |
 
 Cloning this repo directly into Claude Code, Codex, or DeepSeek also works zero-config via the root [CLAUDE.md](CLAUDE.md) and [AGENTS.md](AGENTS.md). Then simply ask:
 
@@ -132,7 +145,7 @@ Cloning this repo directly into Claude Code, Codex, or DeepSeek also works zero-
 
 ## 🧪 Running Tests
 
-Pure-Python unit tests run in `< 2 seconds` with zero GPU or model downloads:
+14 pure-Python unit tests run in `< 3 seconds` with zero GPU or model downloads (covering native `.gp` techniques/triplets/ties/key-changes, HMM modulation tracking, J-Rock chromatic whitelist & harmonic ghost detection, 648mm biomechanical 4-finger/ms-shift solver, split-bend articulation merger, 16th-note zoom microscope, residual diagnostics & `gate`):
 
 ```bash
 pytest -v
