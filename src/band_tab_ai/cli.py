@@ -23,6 +23,7 @@ from .gate import GateThresholds, run_quality_gate
 from .gp5_writer import write_band_gp5
 from .gp_writer import write_band_gp
 from .harness_setup import SUPPORTED_HARNESSES, install_harness_pack
+from .importer import import_external_score
 from .microscope import (
     audit_band_score,
     ensure_44k_wav,
@@ -156,6 +157,36 @@ def inspect_song(
         console.print(f"  • Ready-to-import Drums track: [bold green]{work / 'drums_clean.json'}[/bold green] ({len(drums_track.notes)} clean hits)")
     else:
         console.print("  • Skipped isolated drums extraction (use --drums with YourMT3+ checkpoint installed).")
+
+
+@app.command("import")
+def import_score_cmd(
+    score_file: Path = typer.Argument(..., exists=True, help="External score file (.mid, .midi, .musicxml, .mxl, .gp5, .gp)"),
+    out_json: Optional[Path] = typer.Option(None, "--out", "-o", help="Output band_score.json path"),
+    solve_fingering_opt: bool = typer.Option(False, "--solve-fingering", help="Run Zero-Drop 648mm biomechanical fingering immediately on import"),
+    compile_gp: Optional[Path] = typer.Option(None, "--compile-gp", help="Optional native UTF-8 .gp output path to compile immediately"),
+) -> None:
+    """
+    Universal External Score Importer: bring MIDI / MusicXML / GP5 / GP scores from any frontier model
+    (e.g. Astra, DAWs, or tabs) into BandScore JSON for Zero-Drop biomechanical fingering, audit, gate & native .gp export.
+    """
+    bs = import_external_score(score_file)
+    if solve_fingering_opt:
+        bs.tracks = [solve_track_fingering(t, bs.sections, preserve_all_notes=True, bpm=bs.grid.bpm)[0] for t in bs.tracks]
+
+    target_json = (out_json or score_file.with_name(f"{score_file.stem}_band_score.json")).resolve()
+    save_json(bs, target_json)
+    console.print(
+        f"[bold green]Imported {score_file.suffix.lower()} ->[/bold green] {target_json} "
+        f"({bs.grid.bpm} BPM | {bs.grid.total_bars} bars | {len(bs.tracks)} tracks)"
+    )
+    for t in bs.tracks:
+        console.print(f"  • {t.name} [{t.role}]: {len(t.notes)} notes")
+
+    if compile_gp:
+        out_gp = write_band_gp(bs, compile_gp.resolve())
+        v = validate_gp_file(out_gp)
+        console.print(f"[bold green]Compiled native .gp:[/bold green] {out_gp} ({v['master_bars']} bars, {v['notes']} notes)")
 
 
 @app.command("init-harness")

@@ -564,3 +564,59 @@ def test_quality_gate_pass_and_fail_with_fix_list() -> None:
     assert "technique_invalid" in cats
     assert "impossible_hand_shift" in cats
     assert "unexplained_non_diatonic" in cats
+
+
+def test_universal_importer_midi_musicxml_and_gp7_with_biomechanical_fingering(tmp_path: Path) -> None:
+    """Verify `import_external_score` cleanly imports .mid, .musicxml, and .gp and upgrades fingerings."""
+    import pretty_midi
+    from band_tab_ai.fretboard import solve_track_fingering
+    from band_tab_ai.importer import import_external_score
+
+    # 1. MIDI import + biomechanical fingering
+    pm = pretty_midi.PrettyMIDI(initial_tempo=140.0)
+    gt = pretty_midi.Instrument(program=29, name="Lead Guitar")
+    for idx, pitch in enumerate([64, 67, 69, 72]):
+        gt.notes.append(pretty_midi.Note(velocity=96, pitch=pitch, start=idx * 0.214, end=(idx + 1) * 0.214))
+    bs_inst = pretty_midi.Instrument(program=33, name="Electric Bass")
+    bs_inst.notes.append(pretty_midi.Note(velocity=92, pitch=36, start=0.0, end=0.85))
+    pm.instruments.extend([gt, bs_inst])
+    mid_path = tmp_path / "external_model.mid"
+    pm.write(str(mid_path))
+
+    bs_mid = import_external_score(mid_path)
+    assert len(bs_mid.tracks) == 2
+    assert bs_mid.tracks[0].role == "lead_guitar" and len(bs_mid.tracks[0].notes) == 4
+    assert bs_mid.tracks[1].role == "bass" and len(bs_mid.tracks[1].notes) == 1
+    solved_lead, rep = solve_track_fingering(bs_mid.tracks[0], preserve_all_notes=True, bpm=bs_mid.grid.bpm)
+    assert rep["zero_drop"] is True and rep["unplayable_voicing_count"] == 0
+    assert all(n.string is not None and n.fret is not None for n in solved_lead.notes)
+
+    # 2. MusicXML import
+    mxml = """<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="3.1">
+  <work><work-title>Astra Draft</work-title></work>
+  <part-list><score-part id="P1"><part-name>Lead Guitar</part-name></score-part></part-list>
+  <part id="P1">
+    <measure number="1">
+      <attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>
+      <direction><sound tempo="132"/></direction>
+      <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration></note>
+      <note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration></note>
+      <note><pitch><step>A</step><octave>4</octave></pitch><duration>4</duration></note>
+    </measure>
+  </part>
+</score-partwise>"""
+    xml_path = tmp_path / "astra_draft.musicxml"
+    xml_path.write_text(mxml, encoding="utf-8")
+    bs_xml = import_external_score(xml_path)
+    assert bs_xml.title == "Astra Draft"
+    assert bs_xml.grid.bpm == 132.0
+    assert [n.pitch for n in bs_xml.tracks[0].notes] == [64, 67, 69]
+
+    # 3. Native .gp round-trip import
+    bs_mid.tracks[0] = solved_lead
+    gp_path = tmp_path / "roundtrip.gp"
+    write_band_gp(bs_mid, gp_path)
+    bs_gp = import_external_score(gp_path)
+    assert len(bs_gp.tracks) == 2
+    assert [n.pitch for n in bs_gp.tracks[0].notes] == [64, 67, 69, 72]

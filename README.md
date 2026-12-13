@@ -9,22 +9,22 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-green.svg)](pyproject.toml)
 [![Format: Guitar Pro 7/8 (.gp)](https://img.shields.io/badge/Output-Native%20.gp%20(GPIF)-orange.svg)](src/band_tab_ai/gp_writer.py)
 
-> **Core Positioning**: `band-tab-ai` does not compete with frontier multimodal LLMs at one-shot guessing — it **equips any frontier AI Agent with surgical acoustic tools, a biomechanical fretboard solver, and a hard verification gate**, turning rough 30-second demo drafts into **full-length (100+ bar), 5-track, genuinely playable native `.gp` J-Pop / J-Rock band scores** even on obscure or brand-new songs.
+> **Core Positioning**: `band-tab-ai` does not try to out-listen closed-source native-audio giants (such as GPT-6.3 Astra) — it is the **Open-Source Engineering Harness & Post-Production Engine** for ALL AI band-score transcription workflows:
+> 1. **Model Democratization**: Equips vision/code Agents without flagship native-audio listening (Claude Code, DeepSeek, Codex, Gemini) with local 2-stage separation, full-range F0 microscopes, and structured residual loops so they can transcribe full-length J-Rock band scores;
+> 2. **The Last Mile for Any Model (Including Astra)**: Import external `.mid`, `.musicxml`/`.mxl`, `.gp5`, or `.gp` drafts from any frontier model via **`band-tab-ai import`**, then run **Zero-Drop 648mm biomechanical left-hand fingering, surgical bar-level zoom edits, J-Rock harmony audits, and native UTF-8 `.gp` compilation** — turning impressive audio-level output into rehearsal-ready, human-playable Guitar Pro scores.
 
 ---
 
-## 🤔 Why `band-tab-ai` When Frontier Multimodal LLMs Can One-Shot Tabs?
+## 🤔 Why `band-tab-ai` Even When Frontier Native-Audio Models Are Already Incredible?
 
-Frontier multimodal models are impressive on 15–30s clean excerpts or famous songs they memorized during pretraining. On **full-length, dense dual-distortion J-Rock tracks** meant for real Guitar Pro / TuxGuitar practice, raw one-shot prompting hits 4 physical walls:
+Frontier native-audio models (e.g., Astra with max thinking effort) have crossed an astonishing threshold in full-song listening and arrangement transcription. Yet turning AI output into **daily-driver, human-playable Guitar Pro band scores** still demands deterministic engineering tools that one-shot chat cannot replace:
 
-| Dimension | Raw Polyphonic MIDI-to-Tab | One-Shot Multimodal LLM Prompt | **Frontier LLM + `band-tab-ai v0.8`** |
-| --- | --- | --- | --- |
-| **Distortion Wall & Dual Guitars** | Harmonics hallucinated as chords/melodies | Mix masking hides low pedals, L/R counterpoint & 16th fills | **2-stage separation (6-stem BS-RoFormer + L/C/R azimuth split) + dynamic Lead channel binding + `[!VB]` vocal-bleed alerts** |
-| **Full-Song Consistency** | Fragmented rhythms | Drifts after ~30 bars; copy-pastes Choruses missing fills | **Click-check grid sanity audio + section-diff scanner + on-demand 16th/triplet `zoom` microscope** |
-| **J-Rock Chromaticism & Modulations** | Cannot tell ghosts from borrowed chords | Easily confused by distortion 5th overtones vs real accidentals | **HMM dynamic `key_map` + passing/secondary-dominant/borrowed-chord whitelist + `+12/+19st` harmonic ghost check** |
-| **Guitar Articulation** | Flat quantized MIDI | Mostly bare pitch/rhythm without expressive details | **Acoustic `articulate` detector (auto-merges split bends, tags Pre-bends, Slides, H/P, Vibrato, Palm Mute, Dead Notes)** |
-| **Human Left-Hand Playability** | Impossible `fret 2 + fret 19` stretches | Spatial hallucinations & physically impossible rapid hand jumps | **Zero-Drop biomechanical engine (648mm fret geometry + 4-finger/barre + millisecond shift feasibility + same-string H/P & slide lock)** |
-| **Verification & Format** | No loop; `.gp5` garbles CJK | Blind delivery with unknown errors | **Zero-dependency expressive `audition` (Missing/Extra/Onset F1 + A/B clips) + configurable `gate` + native UTF-8 `.gp`** |
+| Real-World Workflow Need | One-Shot Chat / Raw Automated MIDI | **With `band-tab-ai v0.8` Open-Source Harness** |
+| --- | --- | --- |
+| **No Flagship Native-Audio Access / Budget** | Vision/code Agents (DeepSeek / Claude / Codex) cannot hear dense full mixes directly | **2-stage separation (6-stem BS-RoFormer + L/C/R azimuth split) + `E2–E5` continuous F0 microscope + `audition --json` residual loop** |
+| **Real Left-Hand Playability & Shift Speed** | No physical fretboard geometry — prone to awkward stretches or physically impossible rapid shifts | **Zero-Drop biomechanical engine (648mm fret spacing + 4-finger & 5–6 string barre + millisecond shift feasibility + same-string H/P & slide lock)** |
+| **Surgical Edits Without Breaking Other Bars** | Asking a chat model to fix Bar 47 often drifts or rewrites unrelated bars | **Structured `band_score.json` + on-demand 16th/triplet `zoom` close-up + sub-second incremental compile** |
+| **Upgrading External Drafts & Uniform Delivery** | Mixed `.mid` / `.musicxml` / garbled `.gp5` outputs with no objective verification | **Universal `import` (MIDI / MusicXML / GP5 / GP) + acoustic `articulate` + J-Rock `audit` + configurable `gate` + native UTF-8 `.gp`** |
 
 **The stronger the underlying model becomes, the higher the ceiling with `band-tab-ai`** — just as stronger coding models still rely on compilers, debuggers, linters, and test suites.
 
@@ -120,6 +120,9 @@ band-tab-ai gate "./work/song/band_score.json" --work-dir "./work/song"
 
 # 6. Compile native UTF-8 .gp (<1s — triplets, 32nds, cross-bar ties, H/P, pre-bends, harmonics, faithful rests & per-bar keys)
 band-tab-ai compile "./work/song/band_score.json" --out "./output/song.gp"
+
+# ★ Upgrade Any External Draft (Astra / DAW / MIDI / MusicXML / GP5 / GP) with Zero-Drop biomechanical fingering & native UTF-8 .gp
+band-tab-ai import "external_draft.mid" --out "./work/song/band_score.json" --solve-fingering --compile-gp "./output/song_playable.gp"
 ```
 
 *(An optional `band-tab-ai run` command is also included for quick rough multi-track drafts, though the Agent-Native 6-tool loop above is strongly recommended for playable guitar scores.)*
@@ -145,7 +148,7 @@ Cloning this repo directly into Claude Code, Codex, or DeepSeek also works zero-
 
 ## 🧪 Running Tests
 
-14 pure-Python unit tests run in `< 3 seconds` with zero GPU or model downloads (covering native `.gp` techniques/triplets/ties/key-changes, HMM modulation tracking, J-Rock chromatic whitelist & harmonic ghost detection, 648mm biomechanical 4-finger/ms-shift solver, split-bend articulation merger, 16th-note zoom microscope, residual diagnostics & `gate`):
+15 pure-Python unit tests run in `< 3 seconds` with zero GPU or model downloads (covering native `.gp` techniques/triplets/ties/key-changes, universal MIDI/MusicXML/GP import, HMM modulation tracking, J-Rock chromatic whitelist & harmonic ghost detection, 648mm biomechanical 4-finger/ms-shift solver, split-bend articulation merger, 16th-note zoom microscope, residual diagnostics & `gate`):
 
 ```bash
 pytest -v
