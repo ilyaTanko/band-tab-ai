@@ -100,7 +100,7 @@ def _check_score_structural_integrity(score: BandScore, gp_file: Path | None = N
         issues.append("Score has zero tracks.")
 
     for t in score.tracks:
-        if t.is_percussion or t.role == "keyboard":
+        if t.is_percussion or t.role in ("keyboard", "vocal"):
             continue
         seen_slot_str: set[tuple[int, int, int]] = set()
         for n in t.notes:
@@ -183,7 +183,7 @@ def run_quality_gate(
     has_string_track = False
 
     for t in score.tracks:
-        if t.is_percussion or t.role == "keyboard" or not t.notes:
+        if t.is_percussion or t.role in ("keyboard", "vocal") or not t.notes:
             continue
         has_string_track = True
         bio = audit_track_biomechanics(

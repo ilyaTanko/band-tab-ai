@@ -613,10 +613,20 @@ def test_universal_importer_midi_musicxml_and_gp7_with_biomechanical_fingering(t
     assert bs_xml.grid.bpm == 132.0
     assert [n.pitch for n in bs_xml.tracks[0].notes] == [64, 67, 69]
 
-    # 3. Native .gp round-trip import
+    # 3. Native .gp round-trip import (plus Vocal track verification!)
+    vocal = TrackScore(
+        name="Vocal (主唱)",
+        role="vocal",
+        midi_program=53,
+        tuning=[],
+        notes=[NoteEvent(start_sec=0.0, end_sec=0.42, pitch=69, bar=1, beat_pos=0.0, duration_beats=1.0)],
+    )
     bs_mid.tracks[0] = solved_lead
+    bs_mid.tracks.insert(0, vocal)
     gp_path = tmp_path / "roundtrip.gp"
     write_band_gp(bs_mid, gp_path)
+    info_v = validate_gp_file(gp_path)
+    assert info_v["tracks"][0] == "Vocal (主唱)"
     bs_gp = import_external_score(gp_path)
-    assert len(bs_gp.tracks) == 2
-    assert [n.pitch for n in bs_gp.tracks[0].notes] == [64, 67, 69, 72]
+    assert len(bs_gp.tracks) == 3
+    assert [n.pitch for n in bs_gp.tracks[1].notes] == [64, 67, 69, 72]

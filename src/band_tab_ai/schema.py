@@ -128,7 +128,7 @@ class SectionTechniqueHint(BaseModel):
 
 class TrackScore(BaseModel):
     name: str
-    role: Literal["lead_guitar", "rhythm_guitar", "bass", "drums", "keyboard"]
+    role: Literal["lead_guitar", "rhythm_guitar", "bass", "drums", "keyboard", "vocal"]
     midi_program: int
     is_percussion: bool = False
     tuning: list[int] = Field(default_factory=lambda: list(STANDARD_GUITAR_TUNING))

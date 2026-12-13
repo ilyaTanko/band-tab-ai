@@ -603,12 +603,12 @@ def articulate_band_score(
             end_c = float(np.median(sm[-q1:]))
             rise = mid_peak - start_c
 
-            # Pre-bend & release: starts +80..+230 cents above nominal pitch and drops cleanly back to ~0 cents
-            if 80.0 <= start_c <= 245.0 and abs(end_c) <= 45.0 and (start_c - end_c) >= 75.0:
-                conf = round(float(np.clip(0.75 + 0.20 * (1.0 - abs(end_c) / 50.0), 0.55, 0.96)), 3)
+            # Pre-bend & release: genuine guitar bends occur on treble/melodic strings (>= A3=57) & dur >= 0.24s
+            if n.pitch >= 57 and dur >= 0.26 and 80.0 <= start_c <= 245.0 and abs(end_c) <= 40.0 and (start_c - end_c) >= 85.0:
+                conf = round(float(np.clip(0.75 + 0.20 * (1.0 - abs(end_c) / 45.0), 0.55, 0.96)), 3)
                 semi = 1.0 if start_c >= 150.0 else 0.5
                 rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": f"pre_bend_release(+{semi}st)", "confidence": conf}
-                if conf >= apply_confidence:
+                if conf >= max(apply_confidence, 0.85):
                     n.bend = True
                     n.bend_pre = True
                     n.bend_release = True
@@ -618,12 +618,12 @@ def articulate_band_score(
                     review_candidates.append(rec)
                 continue
 
-            # Standard Bend / Bend-Release
-            if abs(start_c) <= 55.0 and 78.0 <= rise <= 265.0:
-                climb_frac = float(np.mean(sm[q1:] > start_c + 45.0))
-                if climb_frac >= 0.30:
+            # Standard Bend / Bend-Release (melodic register >= A3=57, dur >= 0.24s)
+            if n.pitch >= 57 and dur >= 0.24 and abs(start_c) <= 50.0 and 82.0 <= rise <= 260.0:
+                climb_frac = float(np.mean(sm[q1:] > start_c + 48.0))
+                if climb_frac >= 0.35:
                     semi = 1.0 if rise >= 150.0 else 0.5
-                    is_rel = (mid_peak - end_c) >= 55.0 and abs(end_c) <= 65.0
+                    is_rel = dur >= 0.28 and (mid_peak - end_c) >= 60.0 and abs(end_c) <= 60.0
                     conf = round(float(np.clip(0.65 + 0.32 * climb_frac, 0.55, 0.97)), 3)
                     tech_name = f"bend_release(+{semi}st)" if is_rel else f"bend(+{semi}st)"
                     rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": tech_name, "confidence": conf}
@@ -717,24 +717,35 @@ def articulate_band_score(
                     review_candidates.append(rec)
                 continue
 
-            # Shift / Legato Slide: 2..9 semitones, strong continuous bridge energy
-            if 2 <= interval <= 9 and rms_ratio >= 0.72 and (na.end_sec - na.start_sec) >= 0.16 and not na.slide:
-                s_type = "legato" if flux_ratio < 0.50 else "shift"
-                conf = round(float(np.clip(0.68 + 0.25 * min(1.0, rms_ratio), 0.60, 0.94)), 3)
-                rec = {
-                    "track": track.name,
-                    "bar": na.bar,
-                    "beat": round((na.beat_pos or 0) + 1, 2),
-                    "note": f"{midi_to_name(na.pitch)}->{midi_to_name(nb.pitch)}",
-                    "technique": f"slide_{s_type}",
-                    "confidence": conf,
-                }
-                if conf >= apply_confidence:
-                    na.slide = True
-                    na.slide_type = s_type
-                    applied.append(rec)
-                elif conf >= 0.55:
-                    review_candidates.append(rec)
+            # Shift / Legato Slide: 3..9 semitones, continuous bridge energy AND verified F0 glide across intermediate semitones!
+            if 3 <= interval <= 9 and rms_ratio >= 0.78 and (na.end_sec - na.start_sec) >= 0.20 and not na.slide:
+                g0 = max(0, int((na.end_sec - 0.08) * sr))
+                g1 = min(len(y_lead), int((nb.start_sec + 0.08) * sr))
+                glide_cents, _ = _track_local_pitch_cents(y_lead[g0:g1], sr, na.pitch, search_semitones=float(interval) + 1.0)
+                if len(glide_cents) >= 6:
+                    target_c = float((nb.pitch - na.pitch) * 100.0)
+                    sgn = 1.0 if target_c > 0 else -1.0
+                    # Must actually pass through intermediate pitch region (25%..75% of interval)
+                    in_mid = np.any((glide_cents * sgn > abs(target_c) * 0.25) & (glide_cents * sgn < abs(target_c) * 0.75))
+                    reaches_end = float(np.median(glide_cents[-2:]) * sgn) >= abs(target_c) * 0.75
+                    starts_near = abs(float(np.median(glide_cents[:2]))) <= 55.0
+                    if in_mid and reaches_end and starts_near:
+                        s_type = "legato" if flux_ratio < 0.45 else "shift"
+                        conf = round(float(np.clip(0.76 + 0.20 * min(1.0, rms_ratio), 0.65, 0.96)), 3)
+                        rec = {
+                            "track": track.name,
+                            "bar": na.bar,
+                            "beat": round((na.beat_pos or 0) + 1, 2),
+                            "note": f"{midi_to_name(na.pitch)}->{midi_to_name(nb.pitch)}",
+                            "technique": f"slide_{s_type}",
+                            "confidence": conf,
+                        }
+                        if conf >= apply_confidence:
+                            na.slide = True
+                            na.slide_type = s_type
+                            applied.append(rec)
+                        elif conf >= 0.55:
+                            review_candidates.append(rec)
 
         track.notes = [n for i, n in enumerate(notes) if i not in drop_indices]
 

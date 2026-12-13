@@ -191,13 +191,14 @@ def synthesize_track(track: TrackScore, total_sec: float, sr: int = 22050) -> np
         is_legato_dest = (prev_hopo_end >= 0.0 and abs(n.start_sec - prev_hopo_end) <= 0.07)
         prev_hopo_end = n.end_sec if n.hammer_pull else -1.0
         freq = _midi_to_hz(n.pitch)
-        if role == "keyboard":
-            # Smooth warm pad tone
+        if role in ("keyboard", "vocal"):
+            # Smooth warm pad / vocal melody tone
             n_sam = max(64, int(round(dur * sr)))
             t = np.arange(n_sam, dtype=np.float32) / sr
-            env = np.minimum(1.0, t / 0.12) * np.minimum(1.0, (dur - t) / 0.12)
+            atk = 0.03 if role == "vocal" else 0.12
+            env = np.minimum(1.0, t / atk) * np.minimum(1.0, (dur - t) / max(0.03, atk))
             env = np.clip(env, 0.0, 1.0)
-            tone = (0.7 * np.sin(2 * np.pi * freq * t) + 0.25 * np.sin(4 * np.pi * freq * t)) * env * (n.velocity / 127.0) * 0.18
+            tone = (0.72 * np.sin(2 * np.pi * freq * t) + 0.24 * np.sin(4 * np.pi * freq * t) + 0.08 * np.sin(6 * np.pi * freq * t)) * env * (n.velocity / 127.0) * (0.24 if role == "vocal" else 0.18)
         else:
             tone = _synth_plucked_note(
                 freq=freq,

@@ -109,7 +109,7 @@ def inspect_song(
             drums_wav=Path(sep.stems["drums"]),
             full_audio_wav=wav_44k,
             bpm_override=bpm,
-            checkpoint_path=get_beat_this_ckpt(),
+            beat_this_ckpt=get_beat_this_ckpt(),
         )
         save_json(grid, grid_path)
     console.print(f"Grid: [bold green]{grid.bpm} BPM[/bold green] | {grid.total_bars} bars | first_db={grid.first_downbeat_sec}s")
@@ -296,7 +296,7 @@ def solve_fingering(
             high_fret_max_span=high_fret_span,
         )
         new_tracks.append(solved_t)
-        if not t.is_percussion and t.role != "keyboard":
+        if not t.is_percussion and t.role not in ("keyboard", "vocal"):
             reports[t.name] = rep
 
     bs.tracks = new_tracks
@@ -460,11 +460,20 @@ def audit_score(
         except Exception:
             km_override = None
 
-    ranges = [
-        (1, min(8, bs.grid.total_bars), "Intro_B1_8"),
-    ]
-    if bs.grid.total_bars >= 48:
-        ranges.append((41, min(48, bs.grid.total_bars), "Mid_B41_48"))
+    # Auto-select up to 3 active 8-bar Lead Guitar windows (never waste overlays on silent intro/verse bars!)
+    lead_tr = next((t for t in bs.tracks if t.role == "lead_guitar"), None)
+    active_lead_bars = sorted({n.bar for n in lead_tr.notes if n.bar}) if lead_tr else []
+    ranges: list[tuple[int, int, str]] = []
+    if active_lead_bars:
+        first_b = active_lead_bars[0]
+        mid_b = active_lead_bars[len(active_lead_bars) // 2]
+        late_b = active_lead_bars[int(len(active_lead_bars) * 0.8)]
+        for tag, sb in [("Lead_Early", first_b), ("Lead_Mid", mid_b), ("Lead_Climax", late_b)]:
+            eb = min(bs.grid.total_bars, sb + 7)
+            if not any(abs(sb - prev_s) < 6 for prev_s, _, _ in ranges):
+                ranges.append((sb, eb, f"{tag}_B{sb}_{eb}"))
+    if not ranges:
+        ranges = [(1, min(8, bs.grid.total_bars), "Intro_B1_8")]
 
     report = audit_band_score(
         score=bs,

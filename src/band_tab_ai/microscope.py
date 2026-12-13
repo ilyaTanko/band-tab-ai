@@ -577,25 +577,36 @@ def render_click_check(
         except Exception:
             mp3_path = None
 
-    # Quantitative downbeat alignment against drums onset peaks (or full audio if drums unavailable)
-    ref_sig = mono[:n_sam]
+    # Quantitative downbeat alignment against active drum bars (falls back to full audio if intro has no drums)
+    ref_sig = mono
+    check_bars = sel_bars
     if drums_wav and Path(drums_wav).exists():
         yd, srd = sf.read(str(drums_wav), always_2d=True)
         md = np.mean(yd, axis=1).astype(np.float32)
         if srd != sr:
             md = librosa.resample(md, orig_sr=srd, target_sr=sr)
-        ref_sig = md[: min(len(md), n_sam)]
+        # Pick up to 16 bars where drums actually play (RMS > 0.015) so silent piano intros don't report 0%!
+        active_drum_bars = [
+            bm for bm in grid.bars
+            if int(bm.end_sec * sr) <= len(md)
+            and float(np.sqrt(np.mean(md[int(bm.start_sec * sr) : int(bm.end_sec * sr)] ** 2))) > 0.015
+        ]
+        if active_drum_bars:
+            ref_sig = md
+            check_bars = active_drum_bars[:16]
 
     hop = 256
     oenv = librosa.onset.onset_strength(y=ref_sig, sr=sr, hop_length=hop)
     ot = librosa.frames_to_time(np.arange(len(oenv)), sr=sr, hop_length=hop)
-    med_o = float(np.median(oenv)) + 1e-6
+    pos_o = oenv[oenv > 0]
+    med_o = float(np.median(pos_o)) + 1e-6 if len(pos_o) else 1e-6
     hits = 0
-    for td in downbeat_times:
+    for bm in check_bars:
+        td = bm.beat_times[0] if bm.beat_times else bm.start_sec
         w = (ot >= td - 0.045) & (ot <= td + 0.045)
         if np.any(w) and float(np.max(oenv[w])) >= med_o * 1.4:
             hits += 1
-    align_pct = round(100.0 * hits / max(1, len(downbeat_times)), 1)
+    align_pct = round(100.0 * hits / max(1, len(check_bars)), 1)
 
     return {
         "click_wav": str(wav_path),

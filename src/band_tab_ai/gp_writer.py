@@ -152,6 +152,8 @@ def _pitched_instrument_set_xml(role: str) -> str:
         name, itype = "Electric Bass", "electricBass"
     elif role == "keyboard":
         name, itype = "Acoustic Piano", "acousticPiano"
+    elif role == "vocal":
+        name, itype = "Lead Vocals", "vocals"
     else:
         name, itype = "Electric Guitar", "electricGuitar"
     return f"""<InstrumentSet>
@@ -188,6 +190,7 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         "bass": "el.bs.",
         "drums": "drm.",
         "keyboard": "pno.",
+        "vocal": "voc.",
     }
     color_map = {
         "lead_guitar": "224 92 78",
@@ -195,6 +198,7 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         "bass": "74 144 217",
         "drums": "140 140 155",
         "keyboard": "106 184 128",
+        "vocal": "188 122 224",
     }
     icon_map = {
         "lead_guitar": 5,
@@ -202,6 +206,7 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         "bass": 6,
         "drums": 18,
         "keyboard": 1,
+        "vocal": 19,
     }
     short_name = short_map.get(ts.role, "tr.")
     color = color_map.get(ts.role, "200 120 100")
@@ -226,13 +231,13 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         inst_set_xml = _pitched_instrument_set_xml(ts.role)
         sound_path = "Stringed/Basses/Clean Bass"
         bitset = "0" * len(low_to_high)
-    elif ts.role == "keyboard":
+    elif ts.role in ("keyboard", "vocal"):
         pitches_str = "40 45 50 55 59 64"
         inst_label = "Guitar"
         playing_style = "Default"
         transpose_oct = 0
         inst_set_xml = _pitched_instrument_set_xml(ts.role)
-        sound_path = "Orchestra/Keyboard/Acoustic Piano"
+        sound_path = "Vocals/Vocals/Voice Oohs" if ts.role == "vocal" else "Orchestra/Keyboard/Acoustic Piano"
         bitset = "000000"
     else:
         low_to_high = list(reversed(ts.tuning))
@@ -472,7 +477,7 @@ def write_band_gp(
 
         if ts.is_percussion:
             props.append(f'<Property name="Midi"><Number>{int(ev.pitch)}</Number></Property>')
-        elif ts.role == "keyboard":
+        elif ts.role in ("keyboard", "vocal"):
             props.append(f'<Property name="ConcertPitch">{_midi_to_pitch_xml(ev.pitch, 0)}</Property>')
             props.append(f'<Property name="TransposedPitch">{_midi_to_pitch_xml(ev.pitch, 0)}</Property>')
             props.append(f'<Property name="Midi"><Number>{int(ev.pitch)}</Number></Property>')
@@ -638,7 +643,7 @@ def write_band_gp(
                         next_hopo_strings: set[int] = set()
 
                         for ev in evs:
-                            if not ts.is_percussion and ts.role != "keyboard":
+                            if not ts.is_percussion and ts.role not in ("keyboard", "vocal"):
                                 if ev.string is None or ev.fret is None or ev.string in used_strings:
                                     continue
                                 used_strings.add(ev.string)
@@ -658,7 +663,7 @@ def write_band_gp(
                             is_hopo_dest = bool(
                                 part_i == 0
                                 and not ts.is_percussion
-                                and ts.role != "keyboard"
+                                and ts.role not in ("keyboard", "vocal")
                                 and ev.string in pending_hopo_strings
                             )
                             if part_i == 0 and ev.hammer_pull and ev.string is not None:
@@ -672,7 +677,7 @@ def write_band_gp(
                             pending_hopo_strings = next_hopo_strings
 
                         b_props: list[str] = []
-                        if part_i == 0 and not ts.is_percussion and ts.role != "keyboard":
+                        if part_i == 0 and not ts.is_percussion and ts.role not in ("keyboard", "vocal"):
                             b_dirs = [e.brush_dir for e in evs if e.brush_dir in ("down", "up")]
                             if b_dirs and len(note_ids) >= 2:
                                 d_str = "Down" if b_dirs[0] == "down" else "Up"

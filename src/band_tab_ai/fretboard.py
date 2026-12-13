@@ -203,7 +203,7 @@ def _prune_track_simultaneous_notes(track: TrackScore) -> list[NoteEvent]:
     - Rhythm Guitar: max 4 notes, pitch span <= 17 semitones (compact playable chord / power chord).
     - Bass: strictly monophonic (1 note per beat).
     """
-    if track.is_percussion or track.role == "keyboard" or not track.notes:
+    if track.is_percussion or track.role in ("keyboard", "vocal") or not track.notes:
         return track.notes
 
     by_tk: dict[tuple[int, float], list[NoteEvent]] = defaultdict(list)
@@ -341,7 +341,7 @@ def solve_track_fretboard(
     2. HARD max_span = 4 fret guarantee (0.0% impossible stretches!).
     3. 4-fret Position-Box Inertia + heavy penalty against jumping between high frets (>=6) and open 0!
     """
-    if track.is_percussion or track.role == "keyboard" or not track.notes:
+    if track.is_percussion or track.role in ("keyboard", "vocal") or not track.notes:
         return track
 
     sections = sections or []
@@ -842,7 +842,7 @@ def solve_track_fingering(
     - Returns `(solved_track, fingering_report)` with exact unplayable/too-fast beat diagnostics
       and actionable tuning/capo suggestions!
     """
-    if track.is_percussion or track.role == "keyboard" or not track.notes:
+    if track.is_percussion or track.role in ("keyboard", "vocal") or not track.notes:
         return track, {
             "track": track.name,
             "zero_drop": True,
@@ -1003,9 +1003,11 @@ def solve_track_fingering(
             chosen_idx[t - 1] = max(0, backptr[t][chosen_idx[t]])
 
     new_notes: list[NoteEvent] = []
+    step_note_slices: list[list[NoteEvent]] = []
     for t in range(n_steps):
         evs = events_per_step[t]
         voicing = states_per_step[t][chosen_idx[t]]
+        cur_slice: list[NoteEvent] = []
         for ev, (s, f) in zip(evs, voicing):
             ne = ev.model_copy()
             ne.string = s
@@ -1015,7 +1017,35 @@ def solve_track_fingering(
                 ne.bend_semitones = 0.0
                 ne.bend_pre = False
                 ne.vibrato = False
-            new_notes.append(ne)
+            cur_slice.append(ne)
+        step_note_slices.append(cur_slice)
+
+    # Post-solve physical validity sanitizer: clear H/P or shift/legato slide if the solved next note
+    # ended up on a different string (or >5 frets away for H/P) — physically impossible on guitar!
+    for t in range(n_steps):
+        cur_slice = step_note_slices[t]
+        nxt_slice = step_note_slices[t + 1] if t + 1 < n_steps else []
+        for ne in cur_slice:
+            if ne.hammer_pull:
+                valid_hopo = (
+                    len(cur_slice) == 1
+                    and len(nxt_slice) == 1
+                    and nxt_slice[0].string == ne.string
+                    and 1 <= abs((nxt_slice[0].fret or 0) - (ne.fret or 0)) <= 5
+                )
+                if not valid_hopo:
+                    ne.hammer_pull = False
+            if ne.slide and ne.slide_type in ("shift", "legato"):
+                valid_slide = (
+                    len(cur_slice) == 1
+                    and len(nxt_slice) == 1
+                    and nxt_slice[0].string == ne.string
+                    and nxt_slice[0].fret != ne.fret
+                )
+                if not valid_slide:
+                    ne.slide = False
+                    ne.slide_type = None
+        new_notes.extend(cur_slice)
 
     out_track = track.model_copy()
     out_track.notes = new_notes
@@ -1044,7 +1074,7 @@ def audit_track_biomechanics(
     Standalone Biomechanical Playability & Technique Auditor for ANY Guitar/Bass TrackScore
     (including handcrafted Agent fingerings!). Used directly by `band-tab-ai gate`.
     """
-    if track.is_percussion or track.role == "keyboard" or not track.notes:
+    if track.is_percussion or track.role in ("keyboard", "vocal") or not track.notes:
         return {
             "track": track.name,
             "role": track.role,
