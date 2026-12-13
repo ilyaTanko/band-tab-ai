@@ -1,0 +1,25 @@
+Third-Party Open-Source Projects & Model Checkpoints
+====================================================
+
+band-tab-ai does NOT redistribute pre-trained model weights in this repository.
+Running `band-tab-ai setup` downloads checkpoints directly from their respective
+upstream open-source releases. Users must comply with each upstream project's license:
+
+1. BS-RoFormer-SW (6-stem music source separation)
+   - Upstream: https://github.com/nomadkaraoke/python-audio-separator
+   - Based on BS-RoFormer (ByteDance / lucidrains)
+
+2. beat_this (Variable-meter beat & downbeat tracking)
+   - Upstream: https://github.com/CPJKU/beat_this
+   - License: MIT (code) / CC-BY-4.0 (checkpoints)
+
+3. YourMT3+ (Multi-instrument neural transcription, via mt3-infer)
+   - Upstream: https://github.com/mimbres/YourMT3
+   - Wrapper: https://github.com/openmirlab/mt3-infer
+
+4. PyGuitarPro (Legacy .gp5 export support)
+   - Upstream: https://github.com/Perlence/PyGuitarPro
+   - License: LGPL-3.0
+
+Guitar Pro (.gp / GPIF) is a trademark of Arobas Music. band-tab-ai independently
+generates standard UTF-8 GPIF XML archives compatible with Guitar Pro 7/8 and TuxGuitar.

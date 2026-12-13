@@ -1,0 +1,38 @@
+# Virtual environments & Python build artifacts
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Downloaded model weights (~1.34 GB, fetched via `band-tab-ai setup`)
+models/
+
+# Local song workspaces, ad-hoc song scripts, copyrighted audio & tabs
+work/
+scripts/
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+*.lrc
+*.mid
+*.midi
+*.gp
+*.gp3
+*.gp4
+*.gp5
+*.gpx
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
