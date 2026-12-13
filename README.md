@@ -85,25 +85,28 @@ band-tab-ai setup
 
 ---
 
-## 🎛️ Core Agent-Native Commands
+## 🎛️ Core Agent-Native Commands (v0.8)
 
 ```bash
-# 1. Two-stage separation + 3-channel full-range (E2-E5) microscope + Bass roots + clean Drums JSON
+# 1. Inspect: 2-stage separation + dynamic Lead channel + HMM key_map + click-check + vocal-bleed & section-diff scan + clean Drums
 band-tab-ai inspect "song.flac" --work-dir "./work/song"
 
-# 2. (AI Agent reads the CQT pack + drums_clean.json and writes ./work/song/band_score.json)
+# 2. Zoom (on demand): 16th-note / triplet close-up PNG + 5-cent F0 contour & table for fast solos/bends/chromatic runs
+band-tab-ai zoom "./work/song" --bars 59-62 --subdiv 16
 
-# 3. Zero-dependency self-audition synthesis + Top-K mismatch ranking + Stereo A/B & LLM clips
-band-tab-ai audition "./work/song/band_score.json" --work-dir "./work/song"
+# 3. Articulate: detect/merge Bends/Pre-bends/Releases, Slides, Hammer-On/Pull-Off, Vibrato, Palm Mute & Dead Notes (X)
+band-tab-ai articulate "./work/song/band_score.json" --work-dir "./work/song"
 
-# 4. Compile native UTF-8 .gp (<1s)
+# 4. Fingering: Zero-Drop biomechanical solver (648mm fret geometry + 4-finger/barre + ms hand-shift speed + same-string H/P & slide lock)
+band-tab-ai fingering "./work/song/band_score.json"
+
+# 5. Self-Audition + J-Rock Smart Audit (local key_map, passing/borrowed/V/x whitelist, +12/+19st ghost check) + Configurable Gate
+band-tab-ai audition "./work/song/band_score.json" --work-dir "./work/song" --json
+band-tab-ai audit "./work/song/band_score.json" --work-dir "./work/song"
+band-tab-ai gate "./work/song/band_score.json" --work-dir "./work/song"
+
+# 6. Compile native UTF-8 .gp (<1s — triplets, 32nds, cross-bar ties, H/P, pre-bends, harmonics, faithful rests & per-bar keys)
 band-tab-ai compile "./work/song/band_score.json" --out "./output/song.gp"
-
-# 5. Hard-gate audit: diatonic purity + half-step clash + cyan-box CQT overlays + .gp XML check
-band-tab-ai audit "./work/song/band_score.json" \
-  --work-dir "./work/song" \
-  --key C --mode major \
-  --gp "./output/song.gp"
 ```
 
 *(An optional `band-tab-ai run` command is also included for quick rough multi-track drafts, though the Agent-Native loop above is strongly recommended for playable guitar scores.)*

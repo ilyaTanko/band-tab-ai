@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import soundfile as sf
 
-from .microscope import _cqt_semitone_36bpo, midi_to_name
+from .microscope import _cqt_semitone_36bpo, midi_to_name, resolve_lead_channel
 from .schema import BandScore, NoteEvent, TrackScore
 
 
@@ -40,34 +40,69 @@ def _synth_plucked_note(
     palm_mute: bool = False,
     vibrato: bool = False,
     bend_semitones: float = 0.0,
+    bend_release: bool = False,
+    bend_pre: bool = False,
+    slide_type: str | None = None,
+    soft_attack: bool = False,
+    dead_note: bool = False,
+    harmonic: str | None = None,
 ) -> np.ndarray:
     """
-    Fast, musical plucked-string electric guitar/bass synthesizer (hybrid Karplus-Strong + harmonic envelope).
-    Produces crisp pick attacks & realistic guitar overtones for both human auditioning and CQT comparison.
+    Fast, expressive plucked-string electric guitar/bass synthesizer (pure NumPy, zero external deps).
+    Renders bends (up / release / pre-bend), slide-ins, legato H/P soft attacks, palm mutes,
+    dead notes (X), natural harmonics, vibrato, and warm tanh overdrive for realistic A/B auditioning.
     """
     n_samples = max(64, int(round(dur_sec * sr)))
     t = np.arange(n_samples, dtype=np.float32) / float(sr)
+    gain = (max(20, min(127, velocity)) / 127.0) * 0.32
 
-    # Pitch modulation (vibrato / bend)
+    if dead_note:
+        rng = np.random.default_rng(int(freq * 37) + n_samples)
+        n_d = min(n_samples, int(0.055 * sr))
+        td = np.arange(n_d, dtype=np.float32) / float(sr)
+        thump = (0.65 * rng.standard_normal(n_d).astype(np.float32) + 0.35 * np.sin(2.0 * np.pi * 180.0 * td)) * np.exp(-td * 65.0)
+        out = np.zeros(n_samples, dtype=np.float32)
+        out[:n_d] = thump * gain * 0.85
+        return out
+
+    # Pitch modulation (pre-bend / bend / bend-release / slide-in / vibrato)
     inst_freq = np.full(n_samples, freq, dtype=np.float32)
     if bend_semitones > 0.05:
-        ramp = np.clip(t / max(0.08, min(0.22, dur_sec * 0.45)), 0.0, 1.0)
-        inst_freq *= (2.0 ** ((bend_semitones * ramp) / 12.0)).astype(np.float32)
+        if bend_pre and bend_release:
+            rel_t = np.clip((t - dur_sec * 0.30) / max(0.08, dur_sec * 0.45), 0.0, 1.0)
+            semi_curve = bend_semitones * (1.0 - rel_t)
+        elif bend_pre:
+            semi_curve = np.full(n_samples, bend_semitones, dtype=np.float32)
+        elif bend_release:
+            up_t = np.clip(t / max(0.07, dur_sec * 0.35), 0.0, 1.0)
+            dn_t = np.clip((t - dur_sec * 0.55) / max(0.07, dur_sec * 0.35), 0.0, 1.0)
+            semi_curve = bend_semitones * np.clip(up_t - dn_t, 0.0, 1.0)
+        else:
+            ramp = np.clip(t / max(0.08, min(0.22, dur_sec * 0.45)), 0.0, 1.0)
+            semi_curve = bend_semitones * ramp
+        inst_freq *= (2.0 ** (semi_curve / 12.0)).astype(np.float32)
+
+    if slide_type in ("into_below", "into_above"):
+        s_ramp = np.clip(t / min(0.09, dur_sec * 0.35), 0.0, 1.0)
+        s_off = (-3.0 if slide_type == "into_below" else 3.0) * (1.0 - s_ramp)
+        inst_freq *= (2.0 ** (s_off / 12.0)).astype(np.float32)
+
     if vibrato and dur_sec >= 0.25:
         vib_env = np.clip((t - 0.08) / 0.12, 0.0, 1.0)
         inst_freq *= (1.0 + 0.012 * vib_env * np.sin(2.0 * np.pi * 5.6 * t)).astype(np.float32)
 
     phase = 2.0 * np.pi * np.cumsum(inst_freq) / float(sr)
 
-    # Plucked-string harmonic recipe (bright electric guitar fundamental + 2nd/3rd/4th harmonics)
-    decay_rate = 14.0 if palm_mute else (2.4 if freq < 200.0 else 3.2)
-    env = (1.0 - np.exp(-t / 0.004)) * np.exp(-t * decay_rate)
-    # Crisp release tail to prevent clicks
+    decay_rate = 14.0 if palm_mute else (1.5 if harmonic else (2.4 if freq < 200.0 else 3.2))
+    atk_tc = 0.012 if soft_attack else 0.004
+    env = (1.0 - np.exp(-t / atk_tc)) * np.exp(-t * decay_rate)
     rel = min(int(0.015 * sr), n_samples // 4)
     if rel > 1:
         env[-rel:] *= np.linspace(1.0, 0.0, rel, dtype=np.float32)
 
-    if palm_mute:
+    if harmonic:
+        sig = 0.85 * np.sin(2.0 * phase) + 0.15 * np.sin(phase)
+    elif palm_mute:
         sig = 0.78 * np.sin(phase) + 0.28 * np.sin(2.0 * phase)
     else:
         sig = (
@@ -77,18 +112,18 @@ def _synth_plucked_note(
             + 0.09 * np.sin(4.0 * phase) * np.exp(-t * 4.0)
         )
 
-    # Pick-attack transient burst (first 8 ms)
-    atk_n = min(int(0.008 * sr), n_samples)
-    if atk_n > 4:
-        rng = np.random.default_rng(int(freq * 100) + n_samples)
-        burst = rng.standard_normal(atk_n).astype(np.float32) * np.linspace(0.25, 0.0, atk_n, dtype=np.float32)
-        sig[:atk_n] += burst
+    # Pick-attack transient burst (suppressed for legato Hammer-On / Pull-Off!)
+    if not soft_attack and not harmonic:
+        atk_n = min(int(0.008 * sr), n_samples)
+        if atk_n > 4:
+            rng = np.random.default_rng(int(freq * 100) + n_samples)
+            burst = rng.standard_normal(atk_n).astype(np.float32) * np.linspace(0.25, 0.0, atk_n, dtype=np.float32)
+            sig[:atk_n] += burst
 
     sig = sig * env
-    if overdrive > 1.0:
+    if overdrive > 1.0 and not harmonic:
         sig = np.tanh(sig * overdrive) / np.tanh(overdrive)
 
-    gain = (max(20, min(127, velocity)) / 127.0) * 0.32
     return (sig * gain).astype(np.float32)
 
 
@@ -146,11 +181,15 @@ def synthesize_track(track: TrackScore, total_sec: float, sr: int = 22050) -> np
     role = track.role
     overdrive = 2.0 if role == "lead_guitar" else (2.2 if role == "rhythm_guitar" else (1.2 if role == "bass" else 1.0))
 
-    for n in track.notes:
+    sorted_notes = sorted(track.notes, key=lambda x: (x.start_sec, x.pitch))
+    prev_hopo_end = -1.0
+    for n in sorted_notes:
         s0 = max(0, int(round(n.start_sec * sr)))
         dur = max(0.06, (n.end_sec - n.start_sec) if n.end_sec > n.start_sec else 0.25)
         if n.let_ring:
             dur = max(dur, 0.85)
+        is_legato_dest = (prev_hopo_end >= 0.0 and abs(n.start_sec - prev_hopo_end) <= 0.07)
+        prev_hopo_end = n.end_sec if n.hammer_pull else -1.0
         freq = _midi_to_hz(n.pitch)
         if role == "keyboard":
             # Smooth warm pad tone
@@ -169,6 +208,12 @@ def synthesize_track(track: TrackScore, total_sec: float, sr: int = 22050) -> np
                 palm_mute=n.palm_mute,
                 vibrato=n.vibrato,
                 bend_semitones=n.bend_semitones if n.bend else 0.0,
+                bend_release=n.bend_release,
+                bend_pre=n.bend_pre,
+                slide_type=n.slide_type if n.slide else None,
+                soft_attack=is_legato_dest,
+                dead_note=n.dead_note,
+                harmonic=n.harmonic,
             )
         s1 = min(len(buf), s0 + len(tone))
         if s1 > s0:
@@ -326,6 +371,108 @@ def _compute_window_diagnostics(
     return diagnostics
 
 
+def _compute_global_slot_metrics(
+    orig_sig: np.ndarray,
+    synth_sig: np.ndarray,
+    sr: int,
+    score: BandScore,
+    fmin_midi: int = 40,
+    fmax_midi: int = 76,
+    orig_cqt_override: np.ndarray | None = None,
+) -> dict:
+    """
+    Compute mutually balancing anti-Goodhart accuracy metrics across all active 8th-note slots:
+    - `missing_rate_pct` (Recall penalty: catches sparse rhythms / dropped pedal notes)
+    - `extra_rate_pct` (Precision penalty: catches spurious notes / wrong pitches)
+    - `onset_f1_pct` (Timing accuracy: onset alignment between original stem & synthesized score)
+    """
+    n_semi = fmax_midi - fmin_midi + 1
+    hop = 256
+    C_o = orig_cqt_override if orig_cqt_override is not None else _cqt_semitone_36bpo(orig_sig, sr, fmin_midi, n_semi, hop)
+    C_s = _cqt_semitone_36bpo(synth_sig, sr, fmin_midi, n_semi, hop)
+    n_frames = min(C_o.shape[1], C_s.shape[1])
+    C_o, C_s = C_o[:, :n_frames], C_s[:, :n_frames]
+
+    def _sup2(mat: np.ndarray) -> np.ndarray:
+        out = mat.copy()
+        for i in range(12, n_semi):
+            out[i] = np.maximum(0.0, out[i] - 0.55 * mat[i - 12])
+        return out
+
+    Fo = _sup2(C_o)
+    Fs = _sup2(C_s)
+    times = librosa.frames_to_time(np.arange(n_frames), sr=sr, hop_length=hop)
+    scale_o = max(float(np.percentile(Fo, 98)), 1e-4)
+    scale_s = max(float(np.percentile(Fs, 98)), 1e-4)
+    Fo_n = Fo / scale_o
+    Fs_n = Fs / scale_s
+
+    active_orig_slots = 0
+    active_syn_slots = 0
+    missing_slots = 0
+    extra_slots = 0
+
+    for bm in score.grid.bars:
+        bd = (bm.end_sec - bm.start_sec) / 8.0
+        for e in range(8):
+            idx = np.where((times >= bm.start_sec + e * bd) & (times < bm.start_sec + (e + 1) * bd))[0]
+            if not len(idx):
+                continue
+            vo = np.mean(Fo_n[:, idx], axis=1)
+            vs = np.mean(Fs_n[:, idx], axis=1)
+            top_o, top_s = int(np.argmax(vo)), int(np.argmax(vs))
+            # Check strong original slots (also tolerate 1-semitone vibrato/bend skirt in synth)
+            if vo[top_o] >= 0.50:
+                active_orig_slots += 1
+                s_lo, s_hi = max(0, top_o - 1), min(n_semi, top_o + 2)
+                if float(np.max(vs[s_lo:s_hi])) < 0.18:
+                    missing_slots += 1
+            if vs[top_s] >= 0.45:
+                active_syn_slots += 1
+                o_lo, o_hi = max(0, top_s - 1), min(n_semi, top_s + 2)
+                if float(np.max(vo[o_lo:o_hi])) < 0.18:
+                    extra_slots += 1
+
+    # Onset F1 computed from CQT spectral flux peaks (immune to raw background bleed noise!)
+    def _cqt_onsets(mat: np.ndarray) -> np.ndarray:
+        flux = np.mean(np.maximum(0.0, np.diff(mat, axis=1, prepend=mat[:, :1])), axis=0)
+        if np.max(flux) < 1e-6:
+            return np.array([])
+        pk = librosa.util.peak_pick(flux, pre_max=3, post_max=3, pre_avg=5, post_avg=5, delta=float(np.percentile(flux, 75)) * 0.45, wait=4)
+        return times[pk] if len(pk) else np.array([])
+
+    on_o = _cqt_onsets(Fo_n)
+    on_s = _cqt_onsets(Fs_n)
+    tp = 0
+    used_s: set[int] = set()
+    for t_o in on_o:
+        best_j = None
+        best_d = 0.085
+        for j, t_s in enumerate(on_s):
+            if j in used_s:
+                continue
+            d = abs(float(t_o - t_s))
+            if d <= best_d:
+                best_d = d
+                best_j = j
+        if best_j is not None:
+            used_s.add(best_j)
+            tp += 1
+    prec = tp / max(1, len(on_s))
+    rec = tp / max(1, len(on_o))
+    onset_f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+
+    return {
+        "active_orig_slots": active_orig_slots,
+        "active_synth_slots": active_syn_slots,
+        "missing_slots": missing_slots,
+        "extra_slots": extra_slots,
+        "missing_rate_pct": round(100.0 * missing_slots / max(1, active_orig_slots), 1) if active_orig_slots else 0.0,
+        "extra_rate_pct": round(100.0 * extra_slots / max(1, active_syn_slots), 1) if active_syn_slots else 0.0,
+        "onset_f1_pct": round(100.0 * onset_f1, 1),
+    }
+
+
 def run_audition(
     score: BandScore,
     work_dir: str | Path,
@@ -334,6 +481,7 @@ def run_audition(
     window_bars: int = 4,
     explicit_range: tuple[int, int] | None = None,
     sr: int = 22050,
+    lead_channel: str = "auto",
 ) -> dict:
     """
     Synthesize BandScore, compute bar-by-bar exact-pitch CQT residuals against isolated stems,
@@ -372,19 +520,31 @@ def run_audition(
     sf.write(str(p_guitars), y_guitars, sr)
     sf.write(str(p_full), y_full, sr)
 
-    # 2. Load isolated original stems for bar-by-bar exact-pitch CQT residual comparison
+    # 2. Load dynamically bound Lead channel stem + full guitar stem for residual comparison
     stems_dir = work / "stems"
     pan_dir = work / "pan_stems"
     guitar_wav = stems_dir / "guitar.wav"
-    center_wav = pan_dir / "guitar_center.wav"
+    eff_ch = resolve_lead_channel(
+        explicit=lead_channel if lead_channel != "auto" else score.lead_channel,
+        manifest_path=work / "microscope_manifest.json",
+    )
+    ch_file_map = {
+        "center": pan_dir / "guitar_center.wav",
+        "hard_l": pan_dir / "guitar_hard_L.wav",
+        "hard_r": pan_dir / "guitar_hard_R.wav",
+        "mixed": guitar_wav,
+    }
+    lead_ref_wav = ch_file_map.get(eff_ch, pan_dir / "guitar_center.wav")
+    if not lead_ref_wav.exists() and (pan_dir / "guitar_center.wav").exists():
+        lead_ref_wav = pan_dir / "guitar_center.wav"
 
     bar_lead_stats: list[dict] = []
     bar_guitar_stats: list[dict] = []
     orig_lead_ref: np.ndarray | None = None
     orig_guitar_ref: np.ndarray | None = None
 
-    if center_wav.exists():
-        yc, src = sf.read(str(center_wav), always_2d=True)
+    if lead_ref_wav.exists():
+        yc, src = sf.read(str(lead_ref_wav), always_2d=True)
         orig_lead_ref = librosa.resample(np.mean(yc, axis=1).astype(np.float32), orig_sr=src, target_sr=sr) if src != sr else np.mean(yc, axis=1).astype(np.float32)
         bar_lead_stats = _bar_cqt_similarity(orig_lead_ref, y_lead, sr, score, fmin_midi=40, fmax_midi=76)
 
@@ -502,10 +662,34 @@ def run_audition(
     mean_guitar_cos = round(float(np.mean([b["cosine"] for b in bar_guitar_stats])) * 100.0, 1) if bar_guitar_stats else None
 
     bar_diagnostics = {}
-    if ref_audio is not None and top_windows:
-        bar_diagnostics = _compute_window_diagnostics(ref_audio, syn_audio, sr, score, top_windows)
+    global_slot_metrics = None
+    if ref_audio is not None:
+        # Use subtracted pure-lead CQT when all 3 pan stems exist so rhythm bleed never inflates missing_rate!
+        pure_cqt_ov = None
+        pL, pC, pR = pan_dir / "guitar_hard_L.wav", pan_dir / "guitar_center.wav", pan_dir / "guitar_hard_R.wav"
+        if orig_lead_ref is not None and eff_ch in ("center", "hard_l", "hard_r") and pL.exists() and pC.exists() and pR.exists():
+            def _load_rs(p: Path) -> np.ndarray:
+                a, s = sf.read(str(p), always_2d=True)
+                m = np.mean(a, axis=1).astype(np.float32)
+                return librosa.resample(m, orig_sr=s, target_sr=sr) if s != sr else m
+            cL = _cqt_semitone_36bpo(_load_rs(pL), sr, 40, 37, 256)
+            cC = _cqt_semitone_36bpo(_load_rs(pC), sr, 40, 37, 256)
+            cR = _cqt_semitone_36bpo(_load_rs(pR), sr, 40, 37, 256)
+            nf = min(cL.shape[1], cC.shape[1], cR.shape[1])
+            cL, cC, cR = cL[:, :nf], cC[:, :nf], cR[:, :nf]
+            if eff_ch == "hard_l":
+                pure_cqt_ov = np.maximum(0.0, cL - 0.45 * (0.5 * (cC + cR)))
+            elif eff_ch == "hard_r":
+                pure_cqt_ov = np.maximum(0.0, cR - 0.45 * (0.5 * (cC + cL)))
+            else:
+                pure_cqt_ov = np.maximum(0.0, cC - 0.45 * (0.5 * (cL + cR)))
+
+        global_slot_metrics = _compute_global_slot_metrics(ref_audio, syn_audio, sr, score, orig_cqt_override=pure_cqt_ov)
+        if top_windows:
+            bar_diagnostics = _compute_window_diagnostics(ref_audio, syn_audio, sr, score, top_windows)
 
     report = {
+        "lead_channel": eff_ch,
         "synth_files": {
             "lead": str(p_lead),
             "guitars": str(p_guitars),
@@ -513,6 +697,7 @@ def run_audition(
         },
         "mean_lead_exact_cqt_pct": mean_lead_cos,
         "mean_guitars_exact_cqt_pct": mean_guitar_cos,
+        "global_slot_metrics": global_slot_metrics,
         "top_mismatch_windows": top_windows,
         "bar_diagnostics": bar_diagnostics,
         "ab_clips": ab_clips,

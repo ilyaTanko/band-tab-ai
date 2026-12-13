@@ -525,3 +525,660 @@ def suggest_best_capo(notes: list[NoteEvent], tuning: list[int] = STANDARD_GUITA
         return open_hits * 1.4 + low_fret_hits * 0.5 - capo_pen
 
     return max(range(0, max_capo + 1), key=score_capo)
+
+
+# ============================================================================
+# V0.8 ZERO-DROP BIOMECHANICAL HAND-STATE FRETBOARD ENGINE
+# ============================================================================
+
+GUITAR_SCALE_MM = 648.0  # 25.5" standard electric guitar scale length
+BASS_SCALE_MM = 864.0    # 34" standard electric bass scale length
+
+
+def fret_center_mm(fret: int, scale_mm: float = GUITAR_SCALE_MM) -> float:
+    """Exact physical distance (mm) from nut to the finger-pressing center of `fret`."""
+    if fret <= 0:
+        return 0.0
+    x_prev = scale_mm * (1.0 - (2.0 ** (-(fret - 1) / 12.0)))
+    x_cur = scale_mm * (1.0 - (2.0 ** (-fret / 12.0)))
+    return 0.5 * (x_prev + x_cur)
+
+
+def assign_fingers_to_voicing(
+    voicing: tuple[tuple[int, int], ...] | list[tuple[int, int]],
+    role: str = "lead_guitar",
+    max_fret_span: int = 4,
+    high_fret_max_span: int = 5,
+) -> dict:
+    """
+    Biomechanical Left-Hand 4-Finger & Barre Ergonomics Evaluator:
+    Evaluates whether a simultaneous `(string, fret)` voicing is physically playable by a human left hand:
+    - Computes real millimeter finger span along a 648mm guitar (or 864mm bass) neck.
+    - Assigns Index(1), Middle(2), Ring(3), Pinky(4) (and 0 for open strings), supporting
+      full E-shape / A-shape Index barres and adjacent-string mini-barres (e.g., Ring finger on 4/3/2).
+    - Allows idiomatic J-Rock high-fret + open-string pedals (1-2 fretted notes + open strings).
+    """
+    scale_mm = BASS_SCALE_MM if role == "bass" else GUITAR_SCALE_MM
+    max_reach_mm = 152.0 if role == "bass" else 134.0
+
+    # Check string collisions first
+    strings = [s for s, _ in voicing]
+    if len(set(strings)) != len(strings):
+        return {
+            "playable": False,
+            "is_barre": False,
+            "span_frets": 99,
+            "span_mm": 999.0,
+            "anchor_fret": 0,
+            "fingers": [],
+            "reason": "string_collision",
+        }
+
+    fretted = sorted([(s, f) for s, f in voicing if f > 0], key=lambda x: (x[1], -x[0]))
+    opens = [(s, f) for s, f in voicing if f == 0]
+
+    if not fretted:
+        return {
+            "playable": True,
+            "is_barre": False,
+            "span_frets": 0,
+            "span_mm": 0.0,
+            "anchor_fret": 0,
+            "fingers": [(s, 0, 0) for s, _ in opens],
+            "reason": "open_strings",
+        }
+
+    f_min = min(f for _, f in fretted)
+    f_max = max(f for _, f in fretted)
+    span_frets = f_max - f_min
+    span_mm = round(fret_center_mm(f_max, scale_mm) - fret_center_mm(f_min, scale_mm), 1)
+
+    eff_max_span = high_fret_max_span if (f_min >= 12 and role != "bass") else max_fret_span
+    if span_frets > eff_max_span or span_mm > max_reach_mm:
+        return {
+            "playable": False,
+            "is_barre": False,
+            "span_frets": span_frets,
+            "span_mm": span_mm,
+            "anchor_fret": f_min,
+            "fingers": [],
+            "reason": f"span_exceeded({span_frets}f/{span_mm}mm)",
+        }
+
+    # Open string + high fret check: allow 1-2 fretted notes + open pedal (classic J-Rock/Math-Rock),
+    # reject complex >=3 fretted chord mixed with open strings when f_min >= 6
+    if opens and len(fretted) >= 3 and f_min >= 6:
+        return {
+            "playable": False,
+            "is_barre": False,
+            "span_frets": span_frets,
+            "span_mm": span_mm,
+            "anchor_fret": f_min,
+            "fingers": [],
+            "reason": "complex_high_chord_with_open_strings",
+        }
+
+    # Group fretted notes by fret ascending to test 4-finger + barre feasibility
+    by_fret: dict[int, list[int]] = defaultdict(list)
+    for s, f in fretted:
+        by_fret[f].append(s)
+
+    fret_levels = sorted(by_fret.keys())
+    fingers_out: list[tuple[int, int, int]] = [(s, 0, 0) for s, _ in opens]
+    is_barre = False
+    next_finger = 1
+
+    # Check if lowest fret uses an Index (1) barre (>=2 strings at f_min)
+    lowest_strings = sorted(by_fret[f_min])
+    if len(lowest_strings) >= 2:
+        # Valid index barre as long as no open string is trapped strictly between barred strings
+        open_str_set = {s for s, _ in opens}
+        trapped_open = any(lowest_strings[0] < os < lowest_strings[-1] for os in open_str_set)
+        if not trapped_open and (len(fretted) > 4 or (lowest_strings[-1] - lowest_strings[0]) >= 2):
+            is_barre = True
+            for s in lowest_strings:
+                fingers_out.append((s, f_min, 1))
+            next_finger = 2
+            fret_levels = fret_levels[1:]
+
+    # Assign remaining fretted notes to fingers next_finger..4
+    for fl in fret_levels:
+        strs_at_f = sorted(by_fret[fl], reverse=True)  # lower-pitch strings get lower finger numbers naturally
+        if len(strs_at_f) == 1:
+            if next_finger > 4:
+                return {
+                    "playable": False,
+                    "is_barre": is_barre,
+                    "span_frets": span_frets,
+                    "span_mm": span_mm,
+                    "anchor_fret": f_min,
+                    "fingers": [],
+                    "reason": "exceeds_4_fingers",
+                }
+            # Natural finger spacing: skip a finger if fret jump from anchor is large and room allows
+            fingers_out.append((strs_at_f[0], fl, next_finger))
+            next_finger += 1
+        else:
+            # Multiple notes on same higher fret: either distinct fingers or adjacent-string mini-barre (e.g. A-shape!)
+            remaining_notes = sum(len(by_fret[x]) for x in fret_levels[fret_levels.index(fl) :])
+            is_contiguous = all(
+                abs(a - b) == 1 for a, b in zip(sorted(strs_at_f), sorted(strs_at_f)[1:])
+            )
+            if remaining_notes <= (5 - next_finger):
+                for s in strs_at_f:
+                    fingers_out.append((s, fl, next_finger))
+                    next_finger += 1
+            elif is_contiguous and len(strs_at_f) <= 3 and next_finger <= 4:
+                # Adjacent-string mini-barre with a single finger (e.g., Ring finger on strings 4-3-2)
+                for s in strs_at_f:
+                    fingers_out.append((s, fl, next_finger))
+                next_finger += 1
+            else:
+                return {
+                    "playable": False,
+                    "is_barre": is_barre,
+                    "span_frets": span_frets,
+                    "span_mm": span_mm,
+                    "anchor_fret": f_min,
+                    "fingers": [],
+                    "reason": "exceeds_4_fingers_no_valid_barre",
+                }
+
+    fingers_out.sort(key=lambda x: x[0])
+    return {
+        "playable": True,
+        "is_barre": is_barre,
+        "span_frets": span_frets,
+        "span_mm": span_mm,
+        "anchor_fret": f_min,
+        "fingers": fingers_out,
+        "reason": "barre_ok" if is_barre else "ok",
+    }
+
+
+def evaluate_hand_transition(
+    prev_hand: dict,
+    cur_hand: dict,
+    dt_sec: float,
+    role: str = "lead_guitar",
+    is_same_string_slide: bool = False,
+) -> dict:
+    """
+    Physical Millisecond Transition Feasibility Evaluator ("来不来得及换把"):
+    Computes required palm travel time (mm / human_speed) + barre/chord finger reconfiguration time
+    against the actual beat time gap `dt_sec`.
+    """
+    scale_mm = BASS_SCALE_MM if role == "bass" else GUITAR_SCALE_MM
+    a_prev = int(prev_hand.get("anchor_fret", 0))
+    a_cur = int(cur_hand.get("anchor_fret", 0))
+    dt_ms = max(25.0, float(dt_sec) * 1000.0)
+
+    if a_prev == 0 or a_cur == 0:
+        travel_mm = 0.0
+    else:
+        travel_mm = abs(fret_center_mm(a_cur, scale_mm) - fret_center_mm(a_prev, scale_mm))
+
+    # Max comfortable vs sprint palm shift speed (mm/s)
+    # Within same 4-fret box (<75mm), finger reach handles it with minimal palm move.
+    if is_same_string_slide:
+        move_ms = travel_mm / 1600.0 * 1000.0
+        reconfig_ms = 10.0
+    else:
+        effective_travel = max(0.0, travel_mm - 55.0)
+        move_ms = (effective_travel / 1050.0) * 1000.0
+        prev_barre = bool(prev_hand.get("is_barre", False))
+        cur_barre = bool(cur_hand.get("is_barre", False))
+        n_cur = sum(1 for _, f, _ in cur_hand.get("fingers", []) if f > 0)
+        reconfig_ms = 15.0
+        if cur_barre and not prev_barre:
+            reconfig_ms += 55.0
+        elif cur_barre and prev_barre and a_cur != a_prev:
+            reconfig_ms += 30.0
+        elif n_cur >= 3 and a_cur != a_prev:
+            reconfig_ms += 35.0
+
+    required_ms = round(move_ms + reconfig_ms, 1)
+    ratio = round(required_ms / dt_ms, 2)
+    feasible = ratio <= 1.05
+
+    return {
+        "feasible": feasible,
+        "travel_mm": round(travel_mm, 1),
+        "dt_ms": round(dt_ms, 1),
+        "required_ms": required_ms,
+        "load_ratio": ratio,
+    }
+
+
+def _find_zero_drop_voicings(
+    events: list[NoteEvent],
+    tuning: list[int],
+    role: str = "lead_guitar",
+    capo: int = 0,
+    max_fret: int = 22,
+    max_span: int = 4,
+    high_fret_max_span: int = 5,
+    max_candidates: int = 36,
+) -> tuple[list[tuple[tuple[int, int], ...]], list[dict], bool]:
+    """
+    Generate physically playable 4-finger / barre voicings WITHOUT dropping ANY note!
+    Returns (candidate_voicings, hand_evals, has_playable_solution).
+    If truly no playable voicing exists (e.g., >6 strings or impossible spread), returns a single
+    best-effort non-colliding fallback voicing with `has_playable_solution=False` so zero notes are
+    silently deleted AND the caller reports an explicit unplayable diagnostic!
+    """
+    n_notes = len(events)
+    if n_notes == 0:
+        return [], [], True
+
+    opts_lists = [_valid_positions(e.pitch, tuning, capo=capo, max_fret=max_fret) for e in events]
+    if any(not o for o in opts_lists) or n_notes > len(tuning):
+        # Pitch out of tuning range or more simultaneous notes than strings!
+        fallback = tuple(
+            (o[0] if o else (min(len(tuning), i + 1), max(0, events[i].pitch - (tuning[min(len(tuning) - 1, i)] + capo))))
+            for i, o in enumerate(opts_lists)
+        )
+        return [fallback], [assign_fingers_to_voicing(fallback, role=role, max_fret_span=max_span, high_fret_max_span=high_fret_max_span)], False
+
+    # Cap combinatorial search if 5-6 note chord has huge Cartesian product
+    # Prioritize compact/lower fret options first per pitch
+    trimmed_opts = [sorted(o, key=lambda x: (x[1] > 15, x[1]))[:4] for o in opts_lists]
+
+    playable_cands: list[tuple[float, tuple[tuple[int, int], ...], dict]] = []
+    fallback_best: tuple[float, tuple[tuple[int, int], ...], dict] | None = None
+
+    for combo in product(*trimmed_opts):
+        strings = [s for s, _ in combo]
+        if len(set(strings)) != len(strings):
+            continue
+        he = assign_fingers_to_voicing(combo, role=role, max_fret_span=max_span, high_fret_max_span=high_fret_max_span)
+        str_sorted = sorted(strings)
+        string_gaps = sum(max(0, b - a - 1) for a, b in zip(str_sorted, str_sorted[1:]))
+        fretted = [f for _, f in combo if f > 0]
+        avg_fret = (sum(fretted) / len(fretted)) if fretted else 0.0
+
+        cost = he["span_mm"] * 0.06 + string_gaps * 1.8 + avg_fret * 0.12
+        if he["is_barre"]:
+            cost += 1.2 if n_notes <= 3 else -1.5  # reward standard 5-6 string barre chords!
+        if n_notes == 2 and abs(events[1].pitch - events[0].pitch) == 12 and abs(strings[0] - strings[1]) == 2 and he["span_frets"] in (2, 3):
+            cost -= 4.8  # J-Rock octave riff
+        if n_notes in (2, 3) and (events[1].pitch - events[0].pitch) == 7 and string_gaps == 0 and he["span_frets"] <= 2:
+            cost -= 4.2  # Power chord
+
+        if he["playable"]:
+            playable_cands.append((cost, combo, he))
+        else:
+            fb_cost = he["span_mm"] + string_gaps * 20.0
+            if fallback_best is None or fb_cost < fallback_best[0]:
+                fallback_best = (fb_cost, combo, he)
+
+    if playable_cands:
+        playable_cands.sort(key=lambda x: x[0])
+        top = playable_cands[:max_candidates]
+        return [c for _, c, _ in top], [h for _, _, h in top], True
+
+    if fallback_best is not None:
+        return [fallback_best[1]], [fallback_best[2]], False
+
+    fallback = tuple((o[0] for o in opts_lists))
+    return [fallback], [assign_fingers_to_voicing(fallback, role=role)], False
+
+
+def solve_track_fingering(
+    track: TrackScore,
+    sections: list[SectionTechniqueHint] | None = None,
+    preserve_all_notes: bool = True,
+    bpm: float = 120.0,
+    max_span: int = 4,
+    high_fret_max_span: int = 5,
+) -> tuple[TrackScore, dict]:
+    """
+    V0.8 Zero-Drop Biomechanical Fingering Solver (`band-tab-ai fingering`):
+    - Preserves 100% of transcribed notes when `preserve_all_notes=True` (zero silent drops!).
+    - Models physical 648mm fret spacing (mm), 4-finger + barre assignment, and real millisecond
+      hand-shift feasibility ("来不来得及换把").
+    - Couples techniques tightly: locks `hammer_pull` & `shift/legato slide` onto the SAME string,
+      and forbids open strings on bends & vibrato.
+    - Returns `(solved_track, fingering_report)` with exact unplayable/too-fast beat diagnostics
+      and actionable tuning/capo suggestions!
+    """
+    if track.is_percussion or track.role == "keyboard" or not track.notes:
+        return track, {
+            "track": track.name,
+            "zero_drop": True,
+            "notes_in": len(track.notes),
+            "notes_out": len(track.notes),
+            "unplayable_voicings": [],
+            "impossible_transitions": [],
+            "tuning_suggestions": [],
+        }
+
+    if not preserve_all_notes:
+        solved = solve_track_fretboard(track, sections)
+        bio = audit_track_biomechanics(solved, bpm=bpm, max_span=max_span, high_fret_max_span=high_fret_max_span)
+        bio["zero_drop"] = len(solved.notes) == len(track.notes)
+        bio["notes_in"] = len(track.notes)
+        bio["notes_out"] = len(solved.notes)
+        return solved, bio
+
+    sections = sections or []
+    tuning = track.tuning or (STANDARD_BASS_TUNING if track.role == "bass" else STANDARD_GUITAR_TUNING)
+    capo = track.capo
+    max_fret = 20 if track.role == "bass" else 22
+
+    grouped: dict[tuple[int, float], list[NoteEvent]] = defaultdict(list)
+    for n in track.notes:
+        grouped[(n.bar or 1, round(n.beat_pos or 0.0, 4))].append(n)
+
+    time_keys = sorted(grouped.keys())
+    events_per_step: list[list[NoteEvent]] = []
+    states_per_step: list[list[tuple[tuple[int, int], ...]]] = []
+    hands_per_step: list[list[dict]] = []
+    unplayable_steps: list[dict] = []
+
+    for tk in time_keys:
+        evs = sorted(grouped[tk], key=lambda x: x.pitch)
+        cands, hands, ok = _find_zero_drop_voicings(
+            evs,
+            tuning=tuning,
+            role=track.role,
+            capo=capo,
+            max_fret=max_fret,
+            max_span=max_span,
+            high_fret_max_span=high_fret_max_span,
+        )
+        events_per_step.append(evs)
+        states_per_step.append(cands)
+        hands_per_step.append(hands)
+        if not ok:
+            unplayable_steps.append({
+                "bar": tk[0],
+                "beat": round(tk[1] + 1.0, 2),
+                "pitches": [e.pitch for e in evs],
+                "reason": hands[0]["reason"] if hands else "no_solution",
+                "suggestion": "Try half_step_down/drop_d tuning, add a Capo, or split chord across Lead & Rhythm tracks.",
+            })
+
+    n_steps = len(time_keys)
+    dp: list[list[float]] = []
+    backptr: list[list[int]] = []
+
+    for t in range(n_steps):
+        bar = time_keys[t][0]
+        sec = _get_section_for_bar(bar, sections)
+        style = (
+            (sec.lead_style if track.role == "lead_guitar" else sec.rhythm_style)
+            if sec
+            else ("melody" if track.role == "lead_guitar" else "chord_strum")
+        )
+        cands = states_per_step[t]
+        hands = hands_per_step[t]
+        evs = events_per_step[t]
+
+        cur_costs: list[float] = []
+        cur_ptrs: list[int] = []
+
+        if t > 0:
+            prev_evs = events_per_step[t - 1]
+            dt_sec = max(0.04, evs[0].start_sec - prev_evs[0].start_sec)
+            if dt_sec <= 0.041:
+                # Fallback to BPM-derived beat delta if timestamps are unset/coarse
+                gap_b = max(0.125, (time_keys[t][0] - time_keys[t - 1][0]) * 4.0 + (time_keys[t][1] - time_keys[t - 1][1]))
+                dt_sec = gap_b * (60.0 / max(40.0, bpm))
+            prev_is_hopo = any(e.hammer_pull for e in prev_evs)
+            prev_is_slide = any(e.slide and e.slide_type in ("shift", "legato") for e in prev_evs)
+        else:
+            dt_sec = 2.0
+            prev_is_hopo = False
+            prev_is_slide = False
+
+        for idx_c, (voicing, he) in enumerate(zip(cands, hands)):
+            emit_cost = he["span_mm"] * 0.05 + _section_style_and_technique_cost(voicing, evs, style, track.role)
+            if not he["playable"]:
+                emit_cost += 40.0
+
+            if t == 0:
+                cur_costs.append(emit_cost)
+                cur_ptrs.append(-1)
+            else:
+                best_val = float("inf")
+                best_p = 0
+                prev_cands = states_per_step[t - 1]
+                prev_hands = hands_per_step[t - 1]
+                prev_dp = dp[t - 1]
+                cur_strings = {s for s, _ in voicing}
+
+                for idx_p, (prev_v, prev_h) in enumerate(zip(prev_cands, prev_hands)):
+                    same_str_single = (len(voicing) == 1 and len(prev_v) == 1 and voicing[0][0] == prev_v[0][0])
+                    tr = evaluate_hand_transition(
+                        prev_h,
+                        he,
+                        dt_sec=dt_sec,
+                        role=track.role,
+                        is_same_string_slide=bool(prev_is_slide and same_str_single),
+                    )
+                    # Smooth biomechanical cost + steep penalty if transition exceeds physical time budget!
+                    trans_cost = tr["travel_mm"] * 0.04 + (0.0 if tr["feasible"] else (tr["load_ratio"] - 1.0) * 32.0)
+
+                    # Technique same-string hard coupling for Hammer-On / Pull-Off & Shift/Legato Slides
+                    if prev_is_hopo and len(voicing) == 1 and len(prev_v) == 1:
+                        fret_diff = abs(voicing[0][1] - prev_v[0][1])
+                        if same_str_single and 1 <= fret_diff <= 5:
+                            trans_cost -= 14.0
+                        else:
+                            trans_cost += 28.0
+                    elif prev_is_slide and len(voicing) == 1 and len(prev_v) == 1:
+                        if same_str_single:
+                            trans_cost -= 12.0
+                        else:
+                            trans_cost += 24.0
+
+                    # String-crossing inertia during fast 8th/16th melodic passages
+                    prev_strings = {s for s, _ in prev_v}
+                    if dt_sec <= 0.25 and len(voicing) == 1 and len(prev_v) == 1:
+                        str_jump = abs(voicing[0][0] - prev_v[0][0])
+                        if str_jump == 0:
+                            trans_cost -= 0.6
+                        elif str_jump >= 2:
+                            trans_cost += str_jump * 1.4
+                    elif dt_sec <= 0.35 and (cur_strings & prev_strings):
+                        trans_cost -= 0.4
+
+                    total = prev_dp[idx_p] + trans_cost + emit_cost
+                    if total < best_val:
+                        best_val = total
+                        best_p = idx_p
+
+                cur_costs.append(best_val)
+                cur_ptrs.append(best_p)
+
+        dp.append(cur_costs)
+        backptr.append(cur_ptrs)
+
+    # Backtrack optimal Zero-Drop trajectory
+    chosen_idx = [0] * n_steps
+    if n_steps > 0:
+        chosen_idx[-1] = int(min(range(len(dp[-1])), key=lambda i: dp[-1][i]))
+        for t in range(n_steps - 1, 0, -1):
+            chosen_idx[t - 1] = max(0, backptr[t][chosen_idx[t]])
+
+    new_notes: list[NoteEvent] = []
+    for t in range(n_steps):
+        evs = events_per_step[t]
+        voicing = states_per_step[t][chosen_idx[t]]
+        for ev, (s, f) in zip(evs, voicing):
+            ne = ev.model_copy()
+            ne.string = s
+            ne.fret = f
+            if f == 0:
+                ne.bend = False
+                ne.bend_semitones = 0.0
+                ne.bend_pre = False
+                ne.vibrato = False
+            new_notes.append(ne)
+
+    out_track = track.model_copy()
+    out_track.notes = new_notes
+
+    report = audit_track_biomechanics(out_track, bpm=bpm, max_span=max_span, high_fret_max_span=high_fret_max_span)
+    report["zero_drop"] = len(new_notes) == len(track.notes)
+    report["notes_in"] = len(track.notes)
+    report["notes_out"] = len(new_notes)
+    if unplayable_steps and track.role in ("lead_guitar", "rhythm_guitar"):
+        rec_name, _ = detect_best_guitar_tuning(new_notes)
+        rec_capo = suggest_best_capo(new_notes, tuning)
+        report["tuning_suggestions"] = [f"recommended_tuning={rec_name}", f"recommended_capo={rec_capo}"]
+    else:
+        report["tuning_suggestions"] = []
+
+    return out_track, report
+
+
+def audit_track_biomechanics(
+    track: TrackScore,
+    bpm: float = 120.0,
+    max_span: int = 4,
+    high_fret_max_span: int = 5,
+) -> dict:
+    """
+    Standalone Biomechanical Playability & Technique Auditor for ANY Guitar/Bass TrackScore
+    (including handcrafted Agent fingerings!). Used directly by `band-tab-ai gate`.
+    """
+    if track.is_percussion or track.role == "keyboard" or not track.notes:
+        return {
+            "track": track.name,
+            "role": track.role,
+            "unplayable_voicing_count": 0,
+            "unplayable_voicings": [],
+            "impossible_transition_count": 0,
+            "impossible_transitions": [],
+            "technique_violation_count": 0,
+            "technique_violations": [],
+            "max_span_frets": 0,
+            "max_span_mm": 0.0,
+            "rapid_jump_gt6_pct": 0.0,
+            "position_box_stay_pct": 100.0,
+        }
+
+    grouped: dict[tuple[int, float], list[NoteEvent]] = defaultdict(list)
+    for n in track.notes:
+        grouped[(n.bar or 1, round(n.beat_pos or 0.0, 4))].append(n)
+
+    keys = sorted(grouped.keys())
+    unplayable: list[dict] = []
+    bad_transitions: list[dict] = []
+    tech_violations: list[dict] = []
+
+    max_sp_f = 0
+    max_sp_mm = 0.0
+    rapid_jumps = 0
+    rapid_total = 0
+    box_stays = 0
+    box_total = 0
+
+    prev_hand: dict | None = None
+    prev_evs: list[NoteEvent] | None = None
+    prev_tk: tuple[int, float] | None = None
+
+    for tk in keys:
+        evs = sorted(grouped[tk], key=lambda x: x.pitch)
+        voicing = [(int(e.string or 1), int(e.fret or 0)) for e in evs]
+        he = assign_fingers_to_voicing(voicing, role=track.role, max_fret_span=max_span, high_fret_max_span=high_fret_max_span)
+        max_sp_f = max(max_sp_f, int(he["span_frets"]))
+        max_sp_mm = max(max_sp_mm, float(he["span_mm"]))
+
+        if not he["playable"]:
+            unplayable.append({
+                "bar": tk[0],
+                "beat": round(tk[1] + 1.0, 2),
+                "voicing": voicing,
+                "reason": he["reason"],
+            })
+
+        # Technique physical validity checks on current beat
+        for e in evs:
+            if (e.fret or 0) == 0 and (e.bend or e.vibrato):
+                tech_violations.append({
+                    "bar": tk[0],
+                    "beat": round(tk[1] + 1.0, 2),
+                    "issue": "open_string_bend_or_vibrato",
+                    "string": e.string,
+                    "fret": e.fret,
+                })
+
+        if prev_hand is not None and prev_evs is not None and prev_tk is not None:
+            gap_beats = max(0.125, (tk[0] - prev_tk[0]) * 4.0 + (tk[1] - prev_tk[1]))
+            dt_sec = max(0.04, evs[0].start_sec - prev_evs[0].start_sec)
+            if dt_sec <= 0.041:
+                dt_sec = gap_beats * (60.0 / max(40.0, bpm))
+
+            prev_slide = any(e.slide and e.slide_type in ("shift", "legato") for e in prev_evs)
+            prev_hopo = any(e.hammer_pull for e in prev_evs)
+
+            # Check same-string constraint for H/P and Shift/Legato Slides
+            if prev_hopo and len(prev_evs) == 1 and len(evs) == 1:
+                s_a, f_a = prev_evs[0].string, prev_evs[0].fret
+                s_b, f_b = evs[0].string, evs[0].fret
+                if s_a != s_b or abs((f_b or 0) - (f_a or 0)) > 5:
+                    tech_violations.append({
+                        "bar": prev_tk[0],
+                        "beat": round(prev_tk[1] + 1.0, 2),
+                        "issue": "hopo_not_same_string_or_too_wide",
+                        "from": (s_a, f_a),
+                        "to": (s_b, f_b),
+                    })
+            if prev_slide and len(prev_evs) == 1 and len(evs) == 1:
+                if prev_evs[0].string != evs[0].string:
+                    tech_violations.append({
+                        "bar": prev_tk[0],
+                        "beat": round(prev_tk[1] + 1.0, 2),
+                        "issue": "slide_not_same_string",
+                        "from": (prev_evs[0].string, prev_evs[0].fret),
+                        "to": (evs[0].string, evs[0].fret),
+                    })
+
+            same_str_slide = bool(prev_slide and len(prev_evs) == 1 and len(evs) == 1 and prev_evs[0].string == evs[0].string)
+            tr = evaluate_hand_transition(prev_hand, he, dt_sec=dt_sec, role=track.role, is_same_string_slide=same_str_slide)
+            if not tr["feasible"]:
+                bad_transitions.append({
+                    "bar": tk[0],
+                    "beat": round(tk[1] + 1.0, 2),
+                    "from_anchor": prev_hand["anchor_fret"],
+                    "to_anchor": he["anchor_fret"],
+                    "from_fingers": prev_hand["fingers"],
+                    "to_fingers": he["fingers"],
+                    "travel_mm": tr["travel_mm"],
+                    "dt_ms": tr["dt_ms"],
+                    "required_ms": tr["required_ms"],
+                    "load_ratio": tr["load_ratio"],
+                })
+
+            # Rapid jump (>6 frets within <=1 beat, excluding slides & open strings)
+            a_p, a_c = prev_hand["anchor_fret"], he["anchor_fret"]
+            if gap_beats <= 1.0 and a_p > 0 and a_c > 0 and not same_str_slide:
+                rapid_total += 1
+                if abs(a_c - a_p) > 6:
+                    rapid_jumps += 1
+            if gap_beats <= 0.75 and a_p > 0 and a_c > 0:
+                box_total += 1
+                if abs(a_c - a_p) <= 4:
+                    box_stays += 1
+
+        prev_hand = he
+        prev_evs = evs
+        prev_tk = tk
+
+    return {
+        "track": track.name,
+        "role": track.role,
+        "unplayable_voicing_count": len(unplayable),
+        "unplayable_voicings": unplayable,
+        "impossible_transition_count": len(bad_transitions),
+        "impossible_transitions": bad_transitions,
+        "technique_violation_count": len(tech_violations),
+        "technique_violations": tech_violations,
+        "max_span_frets": max_sp_f,
+        "max_span_mm": round(max_sp_mm, 1),
+        "rapid_jump_gt6_pct": round(100.0 * rapid_jumps / max(1, rapid_total), 2) if rapid_total else 0.0,
+        "position_box_stay_pct": round(100.0 * box_stays / max(1, box_total), 1) if box_total else 100.0,
+    }

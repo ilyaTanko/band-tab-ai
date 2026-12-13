@@ -276,3 +276,291 @@ def test_init_harness_installs_all_profiles(tmp_path: Path) -> None:
         out_files = install_harness_pack(h, tmp_path / h)
         assert len(out_files) >= 1
         assert all(p.exists() and p.stat().st_size > 100 for p in out_files)
+
+
+def test_hmm_dynamic_key_map_detects_jrock_semitone_modulation() -> None:
+    """Verify Viterbi HMM tracks C major (Bars 1-8) -> Db major (+1st lift, Bars 9-16) without 1-bar flicker."""
+    from band_tab_ai.harmony import estimate_key_map_from_chroma
+
+    c_maj = np.array([1.0, 0.0, 0.5, 0.0, 0.8, 0.6, 0.0, 0.9, 0.0, 0.6, 0.0, 0.4], dtype=np.float64)
+    # 1-bar borrowed Bb chord inside C major must NOT trigger a spurious key flip!
+    bb_borrowed = np.array([0.2, 0.0, 0.7, 0.0, 0.0, 0.8, 0.0, 0.2, 0.0, 0.0, 1.0, 0.0], dtype=np.float64)
+    db_maj = np.roll(c_maj, 1)  # +1 semitone lift (C -> C#/Db)
+
+    bars = np.vstack([c_maj] * 5 + [bb_borrowed] + [c_maj] * 2 + [db_maj] * 8)
+    segs = estimate_key_map_from_chroma(bars, min_segment_bars=4)
+    assert len(segs) == 2
+    assert segs[0].key_root == "C" and segs[0].mode == "major"
+    assert segs[0].start_bar == 1 and segs[0].end_bar == 8
+    assert segs[1].key_root == "C#" and segs[1].mode == "major"
+    assert segs[1].start_bar == 9 and segs[1].end_bar == 16
+
+
+def test_jrock_chromatic_whitelist_and_harmonic_ghost_detection() -> None:
+    """Verify J-Rock passing tones, V/vi secondary dominant, borrowed bVII pass cleanly while +19st ghost fails."""
+    from band_tab_ai.harmony import classify_non_diatonic_notes
+
+    grid = _make_sample_grid(bpm=120.0, total_bars=4)
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            # Bar 1: Chromatic passing tone E4 -> F4 -> F#4 -> G4 (legitimate!)
+            NoteEvent(start_sec=0.0, end_sec=0.25, pitch=64, bar=1, beat_pos=0.0, duration_beats=0.5, string=2, fret=5),
+            NoteEvent(start_sec=0.25, end_sec=0.50, pitch=65, bar=1, beat_pos=0.5, duration_beats=0.5, string=2, fret=6),
+            NoteEvent(start_sec=0.50, end_sec=0.75, pitch=66, bar=1, beat_pos=1.0, duration_beats=0.5, string=2, fret=7),
+            NoteEvent(start_sec=0.75, end_sec=1.00, pitch=67, bar=1, beat_pos=1.5, duration_beats=0.5, string=2, fret=8),
+            # Bar 2: V/vi secondary dominant G#4 resolving up to A4 over E bass (legitimate!)
+            NoteEvent(start_sec=2.0, end_sec=2.5, pitch=68, bar=2, beat_pos=0.0, duration_beats=1.0, string=2, fret=9),
+            NoteEvent(start_sec=2.5, end_sec=3.0, pitch=69, bar=2, beat_pos=1.0, duration_beats=1.0, string=2, fret=10),
+            # Bar 3: Borrowed bVII (Bb4) corroborated by Bb bass root (legitimate!)
+            NoteEvent(start_sec=4.0, end_sec=5.0, pitch=70, bar=3, beat_pos=0.0, duration_beats=2.0, string=1, fret=6),
+            # Bar 4: Distortion 3rd-harmonic ghost F#4 (+19st above B2=47 in Rhythm!) -> must be flagged!
+            NoteEvent(start_sec=6.0, end_sec=7.0, pitch=66, bar=4, beat_pos=0.0, duration_beats=2.0, string=2, fret=7),
+        ],
+    )
+    rhythm = TrackScore(
+        name="Rhythm",
+        role="rhythm_guitar",
+        midi_program=30,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=6.0, end_sec=7.0, pitch=47, bar=4, beat_pos=0.0, duration_beats=2.0, string=5, fret=2),  # B2 -> +19st = F#4(66)
+        ],
+    )
+    bass = TrackScore(
+        name="Bass",
+        role="bass",
+        midi_program=33,
+        tuning=list(STANDARD_BASS_TUNING),
+        notes=[
+            NoteEvent(start_sec=2.0, end_sec=3.0, pitch=40, bar=2, beat_pos=0.0, duration_beats=2.0, string=4, fret=0),  # E2 (V/vi)
+            NoteEvent(start_sec=4.0, end_sec=5.0, pitch=46, bar=3, beat_pos=0.0, duration_beats=2.0, string=3, fret=1),  # Bb2 (bVII)
+        ],
+    )
+    score = BandScore(title="JRock Harmony", artist="Test", source_audio="x.wav", grid=grid, tracks=[lead, rhythm, bass])
+    cls = classify_non_diatonic_notes(score, fallback_root="C", fallback_mode="major")
+    assert cls["legitimate_count"] == 3
+    assert cls["unexplained_count"] == 1
+    assert cls["harmonic_ghost_count"] == 1
+    assert cls["harmonic_ghosts"][0]["bar"] == 4 and cls["harmonic_ghosts"][0]["note"] == "F#4"
+
+
+def test_gp_writer_v08_hopo_triplets_prebend_harmonic_crossbar_tie_and_key_change(tmp_path: Path) -> None:
+    """Verify v0.8 GPIF XML emits HopoOrigin/HopoDestination, PrimaryTuplet, Pre-Bend, Natural Harmonic, Cross-bar Tie & per-bar Key."""
+    import xml.etree.ElementTree as ET
+    import zipfile
+    from band_tab_ai.schema import KeySegment
+
+    grid = _make_sample_grid(bpm=140.0, total_bars=2)
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            # Hammer-on pair on string 2 (fret 5 -> fret 7)
+            NoteEvent(start_sec=0.0, end_sec=0.2, pitch=64, bar=1, beat_pos=0.0, duration_beats=0.5, string=2, fret=5, hammer_pull=True),
+            NoteEvent(start_sec=0.2, end_sec=0.4, pitch=66, bar=1, beat_pos=0.5, duration_beats=0.5, string=2, fret=7),
+            # 8th-note triplet group on beat 2 (duration 1/3 beat each)
+            NoteEvent(start_sec=0.4, end_sec=0.54, pitch=67, bar=1, beat_pos=1.0, duration_beats=1.0 / 3.0, string=2, fret=8, tuplet=3),
+            NoteEvent(start_sec=0.54, end_sec=0.68, pitch=69, bar=1, beat_pos=1.0 + 1.0 / 3.0, duration_beats=1.0 / 3.0, string=2, fret=10, tuplet=3),
+            NoteEvent(start_sec=0.68, end_sec=0.82, pitch=71, bar=1, beat_pos=1.0 + 2.0 / 3.0, duration_beats=1.0 / 3.0, string=1, fret=7, tuplet=3),
+            # Natural harmonic at beat 3 + cross-bar tie into bar 2
+            NoteEvent(start_sec=0.85, end_sec=1.28, pitch=76, bar=1, beat_pos=2.0, duration_beats=1.0, string=1, fret=12, harmonic="natural"),
+            NoteEvent(start_sec=1.28, end_sec=2.14, pitch=72, bar=1, beat_pos=3.0, duration_beats=1.0, string=1, fret=8, tie_to_next=True),
+            # Bar 2 Beat 0 continuation + Pre-bend release
+            NoteEvent(start_sec=1.71, end_sec=2.14, pitch=72, bar=2, beat_pos=0.0, duration_beats=1.0, string=1, fret=8),
+            NoteEvent(start_sec=2.14, end_sec=2.57, pitch=74, bar=2, beat_pos=1.0, duration_beats=1.0, string=1, fret=10, bend=True, bend_pre=True, bend_release=True, bend_semitones=1.0),
+        ],
+    )
+    score = BandScore(
+        title="V08 FX Test",
+        artist="Test",
+        source_audio="x.wav",
+        grid=grid,
+        key_map=[
+            KeySegment(start_bar=1, end_bar=1, key_root="C", mode="major"),
+            KeySegment(start_bar=2, end_bar=2, key_root="D", mode="major"),
+        ],
+        tracks=[lead],
+    )
+    gp_out = tmp_path / "v08_fx.gp"
+    write_band_gp(score, gp_out)
+    with zipfile.ZipFile(gp_out, "r") as zf:
+        xml_text = zf.read("Content/score.gpif").decode("utf-8")
+    root = ET.fromstring(xml_text.encode("utf-8"))
+    assert "HopoOrigin" in xml_text and "HopoDestination" in xml_text
+    assert '<PrimaryTuplet num="3" den="2" />' in xml_text
+    assert "<HType>Natural</HType>" in xml_text
+    assert '<Property name="BendOriginValue"><Float>100</Float></Property>' in xml_text
+    assert '<Tie origin="true" destination="false" />' in xml_text
+    assert '<Tie origin="false" destination="true" />' in xml_text
+    keys = [mb.findtext("Key/AccidentalCount") for mb in root.findall(".//MasterBars/MasterBar")]
+    assert keys == ["0", "2"]
+
+
+def test_biomechanical_zero_drop_barre_high_open_pedal_and_ms_transition() -> None:
+    """Verify 648mm geometry, 6-string Barre & high-fret+open pedal acceptance, same-string H/P lock, and ms shift speed."""
+    from band_tab_ai.fretboard import (
+        assign_fingers_to_voicing,
+        audit_track_biomechanics,
+        evaluate_hand_transition,
+        solve_track_fingering,
+    )
+
+    # 1. Full 6-string F major E-shape Barre chord (1-3-3-2-1-1) MUST be playable with 4 fingers!
+    f_barre = [(6, 1), (5, 3), (4, 3), (3, 2), (2, 1), (1, 1)]
+    he_barre = assign_fingers_to_voicing(f_barre, role="rhythm_guitar")
+    assert he_barre["playable"] is True and he_barre["is_barre"] is True
+
+    # 2. Classic J-Rock high-fret + open-string pedal (fret 12 + open high E) MUST be playable!
+    hi_open = [(3, 12), (1, 0)]
+    he_pedal = assign_fingers_to_voicing(hi_open, role="lead_guitar")
+    assert he_pedal["playable"] is True
+
+    # 3. Millisecond transition: fret 1 -> fret 15 in 90ms (160 BPM 16th) is IMPOSSIBLE; in 500ms rest is FEASIBLE!
+    h1 = assign_fingers_to_voicing([(2, 1)], role="lead_guitar")
+    h15 = assign_fingers_to_voicing([(2, 15)], role="lead_guitar")
+    assert evaluate_hand_transition(h1, h15, dt_sec=0.090)["feasible"] is False
+    assert evaluate_hand_transition(h1, h15, dt_sec=0.500)["feasible"] is True
+
+    # 4. Zero-Drop solver preserves ALL 6 barre chord notes AND locks H/P pair onto the SAME string!
+    hopo_track = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=0.0, end_sec=0.25, pitch=64, bar=1, beat_pos=0.0, duration_beats=0.5, hammer_pull=True),  # E4
+            NoteEvent(start_sec=0.25, end_sec=0.50, pitch=66, bar=1, beat_pos=0.5, duration_beats=0.5),                    # F#4
+            NoteEvent(start_sec=0.50, end_sec=0.75, pitch=67, bar=1, beat_pos=1.0, duration_beats=0.5),                    # G4
+        ],
+    )
+    solved, rep = solve_track_fingering(hopo_track, preserve_all_notes=True, bpm=120.0)
+    assert rep["zero_drop"] is True
+    assert len(solved.notes) == 3
+    assert solved.notes[0].string == solved.notes[1].string  # H/P locked on same string!
+    bio = audit_track_biomechanics(solved, bpm=120.0)
+    assert bio["technique_violation_count"] == 0
+    assert bio["unplayable_voicing_count"] == 0
+
+
+def test_articulate_band_score_detects_bend_and_split_bend_merger(tmp_path: Path) -> None:
+    """Verify standalone `articulate_band_score` merges a smoothly bent split 2-note bend into 1 bent note."""
+    from band_tab_ai.articulation import articulate_band_score
+
+    sr = 22050
+    grid = _make_sample_grid(bpm=120.0, total_bars=1)
+    # Synthesize a smooth 1-second full-step bend from D4 (62, 293.66Hz) up to E4 (64, 329.63Hz)
+    n = int(1.2 * sr)
+    t = np.arange(n, dtype=np.float32) / sr
+    ramp = np.clip((t - 0.15) / 0.45, 0.0, 1.0)
+    freq = 293.66 * (2.0 ** ((2.0 * ramp) / 12.0))
+    phase = 2.0 * np.pi * np.cumsum(freq) / sr
+    y = (0.5 * np.sin(phase) + 0.25 * np.sin(2.0 * phase)).astype(np.float32)
+
+    wdir = tmp_path / "work"
+    (wdir / "pan_stems").mkdir(parents=True)
+    (wdir / "stems").mkdir(parents=True)
+    sf.write(str(wdir / "pan_stems" / "guitar_center.wav"), y, sr)
+    sf.write(str(wdir / "stems" / "guitar.wav"), np.stack([y, y], axis=1), sr)
+
+    # Suppose the initial transcription mistakenly split this bend into D4 (0.0-0.5s) + E4 (0.5-1.0s)
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=0.0, end_sec=0.5, pitch=62, bar=1, beat_pos=0.0, duration_beats=1.0, string=3, fret=7),
+            NoteEvent(start_sec=0.5, end_sec=1.0, pitch=64, bar=1, beat_pos=1.0, duration_beats=1.0, string=3, fret=9),
+        ],
+    )
+    score = BandScore(title="Bend Test", artist="Test", source_audio="x.wav", grid=grid, tracks=[lead])
+    updated, rep = articulate_band_score(score, work_dir=wdir, lead_channel="center", apply_confidence=0.80, merge_split_bends=True)
+    assert rep["merged_split_bends"] == 1
+    assert len(updated.tracks[0].notes) == 1
+    assert updated.tracks[0].notes[0].bend is True
+    assert updated.tracks[0].notes[0].bend_semitones == 1.0
+
+
+def test_zoom_microscope_renders_16th_grid_and_table(tmp_path: Path) -> None:
+    """Verify `render_zoom_microscope` renders a crisp 16th-note close-up PNG & numeric table."""
+    from band_tab_ai.microscope import render_zoom_microscope
+    from band_tab_ai.schema import save_json
+
+    sr = 22050
+    grid = _make_sample_grid(bpm=120.0, total_bars=2)
+    wdir = tmp_path / "work"
+    (wdir / "pan_stems").mkdir(parents=True)
+    (wdir / "stems").mkdir(parents=True)
+    save_json(grid, wdir / "beat_grid.json")
+
+    t = np.linspace(0, 4.0, 4 * sr, endpoint=False, dtype=np.float32)
+    sig = 0.4 * np.sin(2 * np.pi * 440.0 * t)  # A4
+    zeros = np.zeros_like(sig)
+    sf.write(str(wdir / "pan_stems" / "guitar_center.wav"), sig, sr)
+    sf.write(str(wdir / "pan_stems" / "guitar_hard_L.wav"), zeros, sr)
+    sf.write(str(wdir / "pan_stems" / "guitar_hard_R.wav"), zeros, sr)
+    sf.write(str(wdir / "stems" / "guitar.wav"), np.stack([sig, sig], axis=1), sr)
+
+    res = render_zoom_microscope(wdir, bar_start=1, bar_end=2, channel="center", subdiv=16)
+    assert Path(res["zoom_png"]).exists()
+    assert Path(res["zoom_table_txt"]).exists()
+    assert res["active_slots"] > 0
+
+
+def test_quality_gate_pass_and_fail_with_fix_list() -> None:
+    """Verify `run_quality_gate` passes a clean J-Rock score and blocks a broken score with actionable fix_list."""
+    from band_tab_ai.gate import GateThresholds, run_quality_gate
+    from band_tab_ai.schema import KeySegment
+
+    grid = _make_sample_grid(bpm=160.0, total_bars=2)
+    # Clean score: C major + legitimate chromatic passing tone F#4 + playable H/P on same string
+    clean_lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=0.0, end_sec=0.1875, pitch=64, bar=1, beat_pos=0.0, duration_beats=0.5, string=2, fret=5, hammer_pull=True),
+            NoteEvent(start_sec=0.1875, end_sec=0.375, pitch=65, bar=1, beat_pos=0.5, duration_beats=0.5, string=2, fret=6),
+            NoteEvent(start_sec=0.375, end_sec=0.5625, pitch=66, bar=1, beat_pos=1.0, duration_beats=0.5, string=2, fret=7),
+            NoteEvent(start_sec=0.5625, end_sec=0.75, pitch=67, bar=1, beat_pos=1.5, duration_beats=0.5, string=2, fret=8),
+        ],
+    )
+    clean_score = BandScore(
+        title="Clean JRock",
+        artist="Test",
+        source_audio="x.wav",
+        grid=grid,
+        key_map=[KeySegment(start_bar=1, end_bar=2, key_root="C", mode="major")],
+        tracks=[clean_lead],
+    )
+    rep_ok = run_quality_gate(clean_score, thresholds=GateThresholds())
+    assert rep_ok["status"] == "PASS"
+    assert rep_ok["p0_passed"] is True
+
+    # Broken score: open-string bend + impossible 160 BPM 16th-note jump (fret 1 -> fret 15 in 93ms!) + unexplained F#4
+    bad_lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=0.0, end_sec=0.093, pitch=64, bar=1, beat_pos=0.0, duration_beats=0.25, string=1, fret=0, bend=True, bend_semitones=1.0),
+            NoteEvent(start_sec=0.093, end_sec=0.187, pitch=65, bar=1, beat_pos=0.25, duration_beats=0.25, string=1, fret=1),
+            NoteEvent(start_sec=0.187, end_sec=0.375, pitch=79, bar=1, beat_pos=0.5, duration_beats=0.5, string=1, fret=15),
+            NoteEvent(start_sec=0.75, end_sec=1.125, pitch=66, bar=1, beat_pos=2.0, duration_beats=1.0, string=2, fret=7),
+        ],
+    )
+    bad_score = BandScore(title="Bad Score", artist="Test", source_audio="x.wav", grid=grid, tracks=[bad_lead])
+    rep_fail = run_quality_gate(bad_score, thresholds=GateThresholds())
+    assert rep_fail["status"] == "FAIL"
+    cats = {item["category"] for item in rep_fail["fix_list"]}
+    assert "technique_invalid" in cats
+    assert "impossible_hand_shift" in cats
+    assert "unexplained_non_diatonic" in cats

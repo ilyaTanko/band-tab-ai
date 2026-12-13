@@ -380,3 +380,371 @@ def detect_lead_expressive_techniques(
 
     logger.info("P0-3 Lead F0 contour analysis: %d bends, %d slides, %d vibratos", bend_cnt, slide_cnt, vib_cnt)
     return out
+
+
+def _pick_attack_flux_at(y: np.ndarray, sr: int, onset_sec: float) -> float:
+    """
+    Measure normalized 1.8k-7.0k Hz positive spectral flux around an onset (distinguishes picked vs legato H/P).
+    Uses `center=False` and RMS-normalized log-compression so boundary zero-padding or silence floors
+    never masquerade as pick transients.
+    """
+    s0 = max(0, int((onset_sec - 0.04) * sr))
+    s1 = min(len(y), int((onset_sec + 0.06) * sr))
+    seg = y[s0:s1]
+    if len(seg) < 640:
+        return 0.0
+    rms = float(np.sqrt(np.mean(seg ** 2))) + 1e-5
+    S = np.abs(librosa.stft(seg, n_fft=512, hop_length=64, center=False))
+    if S.shape[1] < 2:
+        return 0.0
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=512)
+    band = (freqs >= 1800.0) & (freqs <= 7000.0)
+    hi_norm = np.log1p(40.0 * (S[band, :] / rms))
+    flux = np.maximum(0.0, np.diff(hi_norm, axis=1))
+    return float(np.max(np.mean(flux, axis=0))) if flux.size else 0.0
+
+
+def _measure_note_palm_mute_and_dead(seg: np.ndarray, sr: int) -> tuple[float, float]:
+    """
+    Return (palm_mute_conf, dead_note_conf) in [0.0, 1.0]:
+    - Dead Note (X): high spectral flatness (broadband click, no pitched fundamental) + fast decay.
+    - Palm Mute: low high-freq (>2.4kHz) energy relative to low-mid (100-500Hz) + short energy half-life.
+    """
+    if len(seg) < 512 or float(np.max(np.abs(seg))) < 1e-4:
+        return 0.0, 0.0
+    S = np.abs(librosa.stft(seg, n_fft=1024, hop_length=128))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=1024)
+    flatness = float(np.median(librosa.feature.spectral_flatness(S=S + 1e-8)))
+
+    lo_e = float(np.mean(S[(freqs >= 90.0) & (freqs <= 520.0), :])) + 1e-6
+    hi_e = float(np.mean(S[(freqs >= 2400.0) & (freqs <= 7000.0), :]))
+    hi_lo_ratio = hi_e / lo_e
+
+    # Energy decay ratio: tail half vs attack quarter
+    n = len(seg)
+    head_rms = float(np.sqrt(np.mean(seg[: max(64, n // 3)] ** 2))) + 1e-6
+    tail_rms = float(np.sqrt(np.mean(seg[n // 2 :] ** 2)))
+    decay_ratio = tail_rms / head_rms
+
+    dead_conf = 0.0
+    if flatness >= 0.30 and decay_ratio < 0.45:
+        dead_conf = float(np.clip((flatness - 0.25) * 2.2, 0.0, 1.0))
+
+    pm_conf = 0.0
+    if dead_conf < 0.5 and hi_lo_ratio < 0.14 and decay_ratio < 0.42:
+        pm_conf = float(np.clip((0.18 - hi_lo_ratio) * 5.0 * (0.55 - decay_ratio) * 2.5, 0.0, 1.0))
+
+    return round(pm_conf, 3), round(dead_conf, 3)
+
+
+def articulate_band_score(
+    score: "BandScore",
+    work_dir: str | Path,
+    lead_channel: str = "auto",
+    apply_confidence: float = 0.80,
+    merge_split_bends: bool = True,
+) -> tuple["BandScore", dict]:
+    """
+    V0.8 Agent-Mode Expressive Technique Engine (`band-tab-ai articulate`):
+    Inspects isolated guitar stems at the exact Agent-transcribed note windows to detect:
+    1. Bends, Bend-Releases, Pre-Bends (including auto-merging split 2-note bends!)
+    2. Slides (into_below, into_above, shift, legato)
+    3. Hammer-Ons & Pull-Offs (weak pick-attack flux + tight same-string step)
+    4. Vibrato (4.2-8.5 Hz periodic pitch modulation)
+    5. Palm Mutes & Dead Notes (spectral decay & flatness)
+    Auto-applies detections with `confidence >= apply_confidence` and outputs medium-confidence
+    items in `review_candidates` for Agent inspection.
+    """
+    from .microscope import midi_to_name, resolve_lead_channel
+    from .schema import BandScore
+
+    work = Path(work_dir).resolve()
+    pan_dir = work / "pan_stems"
+    stems_dir = work / "stems"
+    eff_ch = resolve_lead_channel(
+        explicit=lead_channel if lead_channel != "auto" else score.lead_channel,
+        manifest_path=work / "microscope_manifest.json",
+    )
+
+    ch_map = {
+        "center": pan_dir / "guitar_center.wav",
+        "hard_l": pan_dir / "guitar_hard_L.wav",
+        "hard_r": pan_dir / "guitar_hard_R.wav",
+        "mixed": stems_dir / "guitar.wav",
+    }
+    lead_wav = ch_map.get(eff_ch, pan_dir / "guitar_center.wav")
+    if not lead_wav.exists():
+        lead_wav = stems_dir / "guitar.wav"
+    if not lead_wav.exists():
+        raise FileNotFoundError(f"No isolated guitar audio found under {work}")
+
+    y_arr, sr = sf.read(str(lead_wav), always_2d=True)
+    y_lead = np.mean(y_arr, axis=1).astype(np.float32)
+
+    out_score = score.model_copy(deep=True)
+    applied: list[dict] = []
+    review_candidates: list[dict] = []
+    merged_bends = 0
+
+    for track in out_score.tracks:
+        if track.role not in ("lead_guitar", "rhythm_guitar") or not track.notes:
+            continue
+
+        notes = sorted(track.notes, key=lambda n: (n.bar or 0, n.beat_pos or 0.0, n.pitch))
+        by_onset: dict[tuple[int, float], list[int]] = defaultdict(list)
+        for idx, n in enumerate(notes):
+            by_onset[(n.bar or 1, n.beat_pos or 0.0)].append(idx)
+
+        # Compute reference pick-attack flux distribution for H/P vs picked discrimination
+        flux_vals = [_pick_attack_flux_at(y_lead, sr, n.start_sec) for n in notes]
+        nonzero_flux = [v for v in flux_vals if v > 0.05]
+        med_flux = float(np.median(nonzero_flux)) if nonzero_flux else 0.25
+
+        # 0. Rhythm track Palm Mute & Dead Note detection
+        if track.role == "rhythm_guitar":
+            rhy_wav = stems_dir / "guitar.wav"
+            if rhy_wav.exists():
+                yr_arr, sr_r = sf.read(str(rhy_wav), always_2d=True)
+                y_rhy = np.mean(yr_arr, axis=1).astype(np.float32)
+            else:
+                y_rhy, sr_r = y_lead, sr
+
+            for tk, idxs in by_onset.items():
+                n0 = notes[idxs[0]]
+                s0 = max(0, int(n0.start_sec * sr_r))
+                s1 = min(len(y_rhy), int(max(n0.end_sec, n0.start_sec + 0.12) * sr_r))
+                pm_c, dead_c = _measure_note_palm_mute_and_dead(y_rhy[s0:s1], sr_r)
+                if dead_c >= apply_confidence:
+                    for i in idxs:
+                        notes[i].dead_note = True
+                    applied.append({"track": track.name, "bar": n0.bar, "beat": round((n0.beat_pos or 0) + 1, 2), "technique": "dead_note", "confidence": dead_c})
+                elif pm_c >= apply_confidence and min(notes[i].pitch for i in idxs) <= 58:
+                    for i in idxs:
+                        notes[i].palm_mute = True
+                    applied.append({"track": track.name, "bar": n0.bar, "beat": round((n0.beat_pos or 0) + 1, 2), "technique": "palm_mute", "confidence": pm_c})
+            track.notes = notes
+            continue
+
+        # 1. Lead single-note & top-voice F0 analysis (Bend / Pre-bend / Release / Slide-in / Vibrato)
+        drop_indices: set[int] = set()
+        single_indices = [i for i, n in enumerate(notes) if len(by_onset[(n.bar or 1, n.beat_pos or 0.0)]) == 1]
+
+        # 1a. Optional split-bend merger: consecutive single notes +1 or +2 semitones with smooth upward F0 & weak 2nd pick
+        if merge_split_bends:
+            for pos in range(len(single_indices) - 1):
+                ia, ib = single_indices[pos], single_indices[pos + 1]
+                if ia in drop_indices:
+                    continue
+                na, nb = notes[ia], notes[ib]
+                dp = nb.pitch - na.pitch
+                gap = nb.start_sec - na.end_sec
+                if dp in (1, 2) and -0.02 <= gap <= 0.06 and na.pitch >= 50:
+                    flux_b = flux_vals[ib]
+                    if flux_b < med_flux * 0.52:
+                        s0 = max(0, int((na.start_sec - 0.01) * sr))
+                        s1 = min(len(y_lead), int((nb.end_sec + 0.01) * sr))
+                        cents, _ = _track_local_pitch_cents(y_lead[s0:s1], sr, na.pitch, search_semitones=3.0)
+                        if len(cents) >= 10:
+                            c_start = float(np.median(cents[: max(2, len(cents) // 5)]))
+                            c_end = float(np.median(cents[-max(2, len(cents) // 4) :]))
+                            target_c = dp * 100.0
+                            if abs(c_start) <= 50.0 and abs(c_end - target_c) <= 45.0:
+                                # Confirm intermediate ramp frames exist (smooth bend, not instant step)
+                                mid = cents[len(cents) // 5 : -max(2, len(cents) // 4)]
+                                if len(mid) >= 3 and np.any((mid > 25.0) & (mid < target_c - 20.0)):
+                                    na.bend = True
+                                    na.bend_semitones = float(dp) * 0.5 if dp == 1 else 1.0
+                                    na.end_sec = nb.end_sec
+                                    na.duration_beats = round((na.duration_beats or 0.5) + (nb.duration_beats or 0.5), 3)
+                                    drop_indices.add(ib)
+                                    merged_bends += 1
+                                    applied.append({
+                                        "track": track.name,
+                                        "bar": na.bar,
+                                        "beat": round((na.beat_pos or 0.0) + 1.0, 2),
+                                        "note": midi_to_name(na.pitch),
+                                        "technique": f"merged_bend(+{na.bend_semitones}st)",
+                                        "confidence": 0.90,
+                                    })
+
+        # 1b. Per-note F0 bend / pre-bend / slide-in / vibrato / dead-note check
+        for idx, n in enumerate(notes):
+            if idx in drop_indices:
+                continue
+            grp = by_onset[(n.bar or 1, n.beat_pos or 0.0)]
+            if len(grp) > 2 or n.pitch < 48:
+                continue
+            if len(grp) == 2 and n.pitch < max(notes[g].pitch for g in grp):
+                continue
+
+            dur = n.end_sec - n.start_sec
+            s0 = max(0, int((n.start_sec - 0.015) * sr))
+            s1 = min(len(y_lead), int((n.end_sec + 0.015) * sr))
+            seg = y_lead[s0:s1]
+
+            # Dead note check on short percussive hits
+            if dur <= 0.25:
+                _pm_c, dead_c = _measure_note_palm_mute_and_dead(seg, sr)
+                if dead_c >= apply_confidence:
+                    n.dead_note = True
+                    applied.append({"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": "dead_note", "confidence": dead_c})
+                    continue
+
+            if dur < 0.13 or n.bend:
+                continue
+
+            cents, _ = _track_local_pitch_cents(seg, sr, n.pitch, search_semitones=3.2)
+            if len(cents) < 8:
+                continue
+            sm = np.array([np.median(cents[max(0, i - 1) : min(len(cents), i + 2)]) for i in range(len(cents))])
+            q1 = max(2, len(sm) // 4)
+            start_c = float(np.median(sm[:q1]))
+            mid_peak = float(np.percentile(sm[q1:], 90))
+            end_c = float(np.median(sm[-q1:]))
+            rise = mid_peak - start_c
+
+            # Pre-bend & release: starts +80..+230 cents above nominal pitch and drops cleanly back to ~0 cents
+            if 80.0 <= start_c <= 245.0 and abs(end_c) <= 45.0 and (start_c - end_c) >= 75.0:
+                conf = round(float(np.clip(0.75 + 0.20 * (1.0 - abs(end_c) / 50.0), 0.55, 0.96)), 3)
+                semi = 1.0 if start_c >= 150.0 else 0.5
+                rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": f"pre_bend_release(+{semi}st)", "confidence": conf}
+                if conf >= apply_confidence:
+                    n.bend = True
+                    n.bend_pre = True
+                    n.bend_release = True
+                    n.bend_semitones = semi
+                    applied.append(rec)
+                elif conf >= 0.55:
+                    review_candidates.append(rec)
+                continue
+
+            # Standard Bend / Bend-Release
+            if abs(start_c) <= 55.0 and 78.0 <= rise <= 265.0:
+                climb_frac = float(np.mean(sm[q1:] > start_c + 45.0))
+                if climb_frac >= 0.30:
+                    semi = 1.0 if rise >= 150.0 else 0.5
+                    is_rel = (mid_peak - end_c) >= 55.0 and abs(end_c) <= 65.0
+                    conf = round(float(np.clip(0.65 + 0.32 * climb_frac, 0.55, 0.97)), 3)
+                    tech_name = f"bend_release(+{semi}st)" if is_rel else f"bend(+{semi}st)"
+                    rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": tech_name, "confidence": conf}
+                    if conf >= apply_confidence:
+                        n.bend = True
+                        n.bend_semitones = semi
+                        n.bend_release = is_rel
+                        applied.append(rec)
+                    elif conf >= 0.55:
+                        review_candidates.append(rec)
+                    continue
+
+            # Slide-in from below/above
+            if abs(end_c) <= 35.0 and dur >= 0.20 and len(sm) >= 10:
+                first_c = float(sm[0])
+                if first_c <= -190.0 and (sm[q1] - first_c) >= 130.0:
+                    conf = round(float(np.clip(0.75 + 0.18 * min(1.0, abs(first_c) / 300.0), 0.60, 0.95)), 3)
+                    rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": "slide_into_below", "confidence": conf}
+                    if conf >= apply_confidence:
+                        n.slide = True
+                        n.slide_type = "into_below"
+                        applied.append(rec)
+                    else:
+                        review_candidates.append(rec)
+                    continue
+                if first_c >= 190.0 and (first_c - sm[q1]) >= 130.0:
+                    conf = round(float(np.clip(0.75 + 0.18 * min(1.0, abs(first_c) / 300.0), 0.60, 0.95)), 3)
+                    rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": "slide_into_above", "confidence": conf}
+                    if conf >= apply_confidence:
+                        n.slide = True
+                        n.slide_type = "into_above"
+                        applied.append(rec)
+                    else:
+                        review_candidates.append(rec)
+                    continue
+
+            # Vibrato on sustained notes
+            if dur >= 0.32 and len(sm) >= 22:
+                body = sm[q1 : -max(1, q1 // 2)]
+                if len(body) >= 14:
+                    centered = body - np.median(body)
+                    std_c = float(np.std(centered))
+                    zc = int(np.sum(np.diff(np.signbit(centered))))
+                    est_hz = (zc / 2.0) / max(len(body) * 0.01, 0.1)
+                    if 16.0 <= std_c <= 65.0 and 4.0 <= est_hz <= 8.8 and zc >= 3:
+                        conf = round(float(np.clip(0.72 + 0.22 * min(1.0, zc / 6.0), 0.60, 0.95)), 3)
+                        rec = {"track": track.name, "bar": n.bar, "beat": round((n.beat_pos or 0) + 1, 2), "note": midi_to_name(n.pitch), "technique": "vibrato", "confidence": conf}
+                        if conf >= apply_confidence:
+                            n.vibrato = True
+                            applied.append(rec)
+                        else:
+                            review_candidates.append(rec)
+
+        # 2. Pairwise transitions: Hammer-On / Pull-Off & Shift/Legato Slides
+        kept_singles = [i for i in single_indices if i not in drop_indices]
+        for ia, ib in zip(kept_singles, kept_singles[1:]):
+            na, nb = notes[ia], notes[ib]
+            gap = nb.start_sec - na.end_sec
+            interval = abs(nb.pitch - na.pitch)
+            if not (-0.025 <= gap <= 0.065) or interval == 0 or na.bend:
+                continue
+
+            flux_b = flux_vals[ib]
+            flux_ratio = flux_b / max(med_flux, 1e-4)
+
+            # Check bridge RMS continuity across transition
+            t_mid = 0.5 * (na.end_sec + nb.start_sec)
+            c0 = max(0, int((t_mid - 0.02) * sr))
+            c1 = min(len(y_lead), int((t_mid + 0.02) * sr))
+            bridge_rms = float(np.sqrt(np.mean(y_lead[c0:c1] ** 2))) if c1 > c0 else 0.0
+            na_s0, na_s1 = max(0, int(na.start_sec * sr)), min(len(y_lead), int(na.end_sec * sr))
+            na_rms = float(np.sqrt(np.mean(y_lead[na_s0:na_s1] ** 2))) if na_s1 > na_s0 else 1.0
+            rms_ratio = bridge_rms / max(na_rms, 1e-5)
+
+            # Hammer-On / Pull-Off: 1..4 semitones, weak pick attack on 2nd note, continuous energy
+            if 1 <= interval <= 4 and flux_ratio < 0.48 and rms_ratio >= 0.45 and not na.slide:
+                conf = round(float(np.clip(0.88 - 0.65 * flux_ratio, 0.55, 0.95)), 3)
+                lbl = "hammer_on" if nb.pitch > na.pitch else "pull_off"
+                rec = {
+                    "track": track.name,
+                    "bar": na.bar,
+                    "beat": round((na.beat_pos or 0) + 1, 2),
+                    "note": f"{midi_to_name(na.pitch)}->{midi_to_name(nb.pitch)}",
+                    "technique": lbl,
+                    "confidence": conf,
+                }
+                if conf >= apply_confidence:
+                    na.hammer_pull = True
+                    applied.append(rec)
+                elif conf >= 0.55:
+                    review_candidates.append(rec)
+                continue
+
+            # Shift / Legato Slide: 2..9 semitones, strong continuous bridge energy
+            if 2 <= interval <= 9 and rms_ratio >= 0.72 and (na.end_sec - na.start_sec) >= 0.16 and not na.slide:
+                s_type = "legato" if flux_ratio < 0.50 else "shift"
+                conf = round(float(np.clip(0.68 + 0.25 * min(1.0, rms_ratio), 0.60, 0.94)), 3)
+                rec = {
+                    "track": track.name,
+                    "bar": na.bar,
+                    "beat": round((na.beat_pos or 0) + 1, 2),
+                    "note": f"{midi_to_name(na.pitch)}->{midi_to_name(nb.pitch)}",
+                    "technique": f"slide_{s_type}",
+                    "confidence": conf,
+                }
+                if conf >= apply_confidence:
+                    na.slide = True
+                    na.slide_type = s_type
+                    applied.append(rec)
+                elif conf >= 0.55:
+                    review_candidates.append(rec)
+
+        track.notes = [n for i, n in enumerate(notes) if i not in drop_indices]
+
+    report = {
+        "lead_channel": eff_ch,
+        "apply_confidence": apply_confidence,
+        "merged_split_bends": merged_bends,
+        "applied_count": len(applied),
+        "review_candidate_count": len(review_candidates),
+        "applied": applied,
+        "review_candidates": review_candidates,
+    }
+    return out_score, report

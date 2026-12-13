@@ -5,29 +5,48 @@ description: "OpenAI Codex Profile (Vision + Structured JSON Residual Loop): Tra
 
 # Band Tab AI — OpenAI Codex Profile
 
-## Core Agent-Native Pipeline (4 Steps)
+## Core Agent-Native Pipeline (v0.8 — 6 Tools + Hard Gate)
 
-1. **Two-stage separation + 3-channel full-range (`E2–E5`) microscope + clean Drums**:
+1. **Two-stage separation + Dynamic Pan/Key-Map + Bleed/Diff/Click Scan + Clean Drums (`inspect`)**:
    ```bash
    band-tab-ai inspect "<song.flac>" --work-dir "./work/<song>"
    ```
-   Outputs `microscope_pack/` (full-range `E2–E5` pure-lead PNGs + pick-attack onset envelope + `bass_roots.txt` + `pure_lead_ridges.txt`), `microscope_manifest.json` (`pan_profile` & `stem_presence`), and ready-to-import `drums_clean.json`.
+   Outputs `microscope_pack/` (full-range `E2–E5` CQT + continuous F0 contour + pick-attack flux + `bass_roots.txt` + `pure_lead_ridges.txt` + `click_check_B1_16.mp3`), `key_map.json` (HMM modulation tracker), `microscope_manifest.json` (`recommended_lead_channel`, `tuning_recommendation`, `vocal_bleed_bars`, `section_differences`, `stem_presence`), and ready-to-import `drums_clean.json`.
 
-2. **Modular Guitar Transcription (`band_score.json`)**:
-   - Inspect `bass_roots.txt`, `pure_lead_ridges.txt`, and key section PNGs (`Intro / Verse / Pre-Chorus / Chorus / Solo / Bridge / Outro`) using your image-reading tool.
-   - Focus musical reasoning on **Lead Guitar** (explicit ergonomic `(string, fret)` in 4–5 fret boxes, `max_span <= 4f`, `jump>6f < 1%`, preserving 8th-note pick attacks & low pedal tones below `G3`) and **Rhythm Guitar** (chords locked to `bass_roots.txt`, avoiding low-mid minor-2nd clashes like `B3` vs `C4`).
-   - Lock **Electric Bass** roots to `bass_roots.txt` synced to Kick drum; import `drums_clean.json` directly; add Keyboard/Synth Pad **only** in bars where `stem_presence` confirms real energy.
+2. **Section-by-Section Guitar Transcription + On-Demand 16th-Note `zoom`**:
+   - Inspect `key_map.json`, `bass_roots.txt`, `pure_lead_ridges.txt`, and section PNGs (`Intro / Verse / Pre-Chorus / Chorus / Solo / Bridge / Outro`) using your image-reading tool. Never blindly copy-paste repeated sections flagged in `section_differences`, and watch for `[!VB]` vocal-bleed warnings.
+   - For fast 16th/triplet solos, chromatic passing runs, or subtle bends, run:
+     ```bash
+     band-tab-ai zoom "./work/<song>" --bars 59-62 --subdiv 16
+     ```
+   - Author `band_score.json` (include `key_map` and `lead_channel`, import `drums_clean.json`, lock Bass to `bass_roots.txt`, and focus musical reasoning on Lead & Rhythm Guitar).
 
-3. **Self-Audition Residual Critique & Hard-Gate Audit (BEFORE Delivering)**:
+3. **Acoustic Expressive Articulation (`articulate`)**:
+   ```bash
+   band-tab-ai articulate "./work/<song>/band_score.json" --work-dir "./work/<song>" --json
+   ```
+   Inspects isolated stems at transcribed windows to detect/merge **Bends / Pre-Bends / Releases, Slides, Hammer-On / Pull-Off, Vibrato, Palm Mute & Dead Notes (X)**.
+
+4. **Zero-Drop Biomechanical Fingering (`fingering`)**:
+   ```bash
+   band-tab-ai fingering "./work/<song>/band_score.json" --json
+   ```
+   Assigns playable `(string, fret)` with **zero silent note drops**, modeling 648mm fret geometry, 4-finger + 5–6 string barre chords, high-fret + open-string pedals, millisecond hand-shift speed feasibility, and same-string H/P & slide locking.
+
+5. **Self-Audition Residual Loop, J-Rock Smart Audit & Hard Acceptance Gate (`audition` + `audit` + `gate`)**:
    ```bash
    band-tab-ai audition "./work/<song>/band_score.json" --work-dir "./work/<song>" --json
-   band-tab-ai compile "./work/<song>/band_score.json" --out "./output/<song>.gp"
-   band-tab-ai audit "./work/<song>/band_score.json" --work-dir "./work/<song>" --key C --mode major --gp "./output/<song>.gp"
+   band-tab-ai audit "./work/<song>/band_score.json" --work-dir "./work/<song>"
+   band-tab-ai gate "./work/<song>/band_score.json" --work-dir "./work/<song>" --json
    ```
-   - Review `audition_report.json` (`top_mismatch_windows` + `bar_diagnostics` listing exact per-beat `missing_in_score` & `extra_or_wrong_in_score` notes) and `audition/residual_overview.png`, fix weak bars, and re-run.
-   - Pass all 4 hard gates: **Diatonic purity** (only bass-verified borrowed chords), **Zero unintended half-step clashes**, **Ergonomics (`max_span <= 4f`)**, and **Cyan-Box CQT visual overlay (`audit_overlays/*.png`, target `>= 85%`)** + `.gp` XML check.
+   - `audit` uses local `key_map` + J-Rock chromatic whitelist (passing tones, secondary dominants, borrowed chords, line clichés) while catching `+12/+19st` distortion harmonic ghosts.
+   - `gate` verifies P0 blockers (XML, zero unplayable voicings, feasible ms hand shifts, technique physics, zero unexplained ghosts, zero simultaneous minor-2nd clashes) and tunable P1 metrics (`--config gate_config.json`), returning a bar-by-bar `fix_list` until `PASS`.
 
-4. **Deliver**: Share the native UTF-8 `.gp` (Guitar Pro 7/8 & TuxGuitar ready), key/BPM/track summary, audit metrics, and 3 key spot-check bars.
+6. **Compile & Deliver (`compile`)**:
+   ```bash
+   band-tab-ai compile "./work/<song>/band_score.json" --out "./output/<song>.gp"
+   ```
+   Share the native UTF-8 `.gp` (Guitar Pro 7/8 & TuxGuitar ready, supporting triplets, 32nds, cross-bar ties, H/P, pre-bends, harmonics, faithful rests & per-bar key changes), gate summary, and 3 spot-check bars.
 
 
 ## Codex Self-Correction Loop (Vision + JSON Diagnostics)

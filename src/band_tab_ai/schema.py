@@ -71,6 +71,16 @@ class BeatGrid(BaseModel):
     tracker_backend: str = "beat_this"
 
 
+class KeySegment(BaseModel):
+    """Per-section musical key (supports J-Rock modulations like +1st/+2st chorus lifts)."""
+
+    start_bar: int
+    end_bar: int
+    key_root: str = "C"
+    mode: Literal["major", "minor"] = "major"
+    confidence: float = 1.0
+
+
 class NoteEvent(BaseModel):
     start_sec: float
     end_sec: float
@@ -89,11 +99,17 @@ class NoteEvent(BaseModel):
     bend: bool = False
     bend_semitones: float = 0.0       # e.g. 0.5 (half-step), 1.0 (full-step)
     bend_release: bool = False        # bend up then release back down
+    bend_pre: bool = False            # pre-bend at onset (optionally release)
     slide: bool = False
-    slide_type: str | None = None     # "shift", "legato", "into_below", "into_above"
+    slide_type: str | None = None     # "shift", "legato", "into_below", "into_above", "out_down", "out_up"
     vibrato: bool = False
     hammer_pull: bool = False
+    harmonic: str | None = None       # "natural", "pinch", "artificial"
     brush_dir: str | None = None      # "down", "up" (strumming / pick direction)
+    # Rhythm & audit metadata (v0.8)
+    tuplet: int | None = None         # e.g. 3 (triplet), 6 (sextuplet)
+    tie_to_next: bool = False         # explicit tie across barline or beat
+    annotation: str | None = None     # optional audit whitelist note (e.g. "borrowed bVII", "passing tone")
 
 
 class SectionTechniqueHint(BaseModel):
@@ -129,6 +145,8 @@ class BandScore(BaseModel):
     grid: BeatGrid
     sections: list[SectionTechniqueHint] = Field(default_factory=list)
     tracks: list[TrackScore] = Field(default_factory=list)
+    key_map: list[KeySegment] = Field(default_factory=list)
+    lead_channel: Literal["auto", "center", "hard_l", "hard_r", "mixed"] = "auto"
 
 
 class SectionEvalMetric(BaseModel):

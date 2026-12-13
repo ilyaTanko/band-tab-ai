@@ -59,25 +59,28 @@ band-tab-ai setup
 
 ---
 
-## 🎛️ 核心 Agent-Native 命令
+## 🎛️ 核心 Agent-Native 命令 (v0.8)
 
 ```bash
-# 1. 两级分离 + 三声道全音域 (E2-E5) 显微镜 + 贝斯根音表 + 自动干净鼓轨 JSON
+# 1. 一键体检与解剖：两级分离 + 动态声道绑定 + HMM 动态转调 key_map + 节拍体检 + 主唱串音警戒 + 段落差异扫描 + 干净鼓轨
 band-tab-ai inspect "song.flac" --work-dir "./work/song"
 
-# 2. （AI Agent 读取频谱数据包与 drums_clean.json，编写 ./work/song/band_score.json）
+# 2. （AI Agent 分段精扒，遇到 16 分速弹 Solo、半音经过音或推弦时随时放大局部特写）
+band-tab-ai zoom "./work/song" --bars 59-62 --subdiv 16
 
-# 3. 零依赖本地合成试听 + Top-K 残差定位 + 左右耳 A/B 与音频大模型对照片段
-band-tab-ai audition "./work/song/band_score.json" --work-dir "./work/song"
+# 3. 声学技巧精测：回源干声检测推弦/预推弦/滑弦/击勾弦/揉弦/闷音/制音（自动合并拆开的推弦）
+band-tab-ai articulate "./work/song/band_score.json" --work-dir "./work/song"
 
-# 4. 秒级编译原生 UTF-8 .gp
+# 4. Zero-Drop 左手生物力学无损指板求解（648mm 品距 + 4指横按 + 毫秒换把速度判定 + 击勾弦/滑弦同弦锁定）
+band-tab-ai fingering "./work/song/band_score.json"
+
+# 5. 残差自检 + 日摇乐理审查（支持转调、经过音/副属/借用和弦白名单与 +12/+19st 泛音排雷）+ 可调阈值门禁验收
+band-tab-ai audition "./work/song/band_score.json" --work-dir "./work/song" --json
+band-tab-ai audit "./work/song/band_score.json" --work-dir "./work/song"
+band-tab-ai gate "./work/song/band_score.json" --work-dir "./work/song"
+
+# 6. 秒级编译原生 UTF-8 .gp（支持三连音、32分音符、跨小节连音线、击勾弦、预推弦、泛音、准确休止符与动态调号）
 band-tab-ai compile "./work/song/band_score.json" --out "./output/song.gp"
-
-# 5. 硬门禁审计：离调审计 + 半音碰音审计 + 青色方框叠图 + .gp XML 校验
-band-tab-ai audit "./work/song/band_score.json" \
-  --work-dir "./work/song" \
-  --key C --mode major \
-  --gp "./output/song.gp"
 ```
 
 *（仓库仍保留 `band-tab-ai run` 作为快速参考底稿命令，但真正可弹的吉他与乐队总谱强烈推荐走上述 Agent 闭环。）*

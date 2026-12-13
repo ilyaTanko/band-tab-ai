@@ -1,9 +1,5 @@
-# CLAUDE.md — band-tab-ai
+# band-tab-ai (Claude Code Instructions)
 
-For music / guitar tab transcription tasks in this repo, follow [skills/band-tab-ai/SKILL.md](skills/band-tab-ai/SKILL.md) (or the Claude Code profile in [harnesses/claude-code/](harnesses/claude-code/)).
-
-Core Agent-Native loop:
-1. `band-tab-ai inspect "<song>" --work-dir "./work/<song>"`
-2. Inspect `microscope_pack/*.png` (`E2–E5` CQT + onsets) + `bass_roots.txt` + `drums_clean.json` and author `band_score.json`.
-3. `band-tab-ai audition "./work/<song>/band_score.json" --work-dir "./work/<song>" --json` — resolve `bar_diagnostics.missing_in_score` & `extra_or_wrong_in_score`.
-4. `band-tab-ai compile` & `band-tab-ai audit` (diatonic purity, clash audit, cyan-box CQT visual overlays, `.gp` XML check).
+When asked to transcribe a song into Guitar Pro (`.gp`) tabs, follow `.claude/skills/band-tab-ai/SKILL.md`.
+Always use the Agent-Native 4-step loop:
+`band-tab-ai inspect` -> inspect E2-E5 CQT PNGs & author `band_score.json` -> `band-tab-ai audition --json` (fix `missing_in_score` / `extra_or_wrong_in_score`) -> `band-tab-ai audit` & `band-tab-ai compile`.

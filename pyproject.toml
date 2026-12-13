@@ -1,6 +1,6 @@
 [project]
 name = "band-tab-ai"
-version = "0.7.0"
+version = "0.8.0"
 description = "Agent-Native, Playability-First J-Pop / J-Rock AI Band Score Transcriber outputting native UTF-8 Guitar Pro (.gp) files"
 readme = "README.md"
 license = { text = "MIT" }

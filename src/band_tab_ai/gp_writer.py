@@ -7,43 +7,94 @@ from collections import defaultdict
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from .harmony import key_for_bar, key_to_gpif_signature
 from .schema import BandScore, NoteEvent, TrackScore
 
-# 16th-note slots -> (GPIF NoteValue, is_dotted)
-SLOT_TO_GPIF_RHYTHM: list[tuple[int, str, bool]] = [
-    (16, "Whole", False),
-    (12, "Half", True),
-    (8, "Half", False),
-    (6, "Quarter", True),
-    (4, "Quarter", False),
-    (3, "Eighth", True),
-    (2, "Eighth", False),
-    (1, "16th", False),
-]
+# 24 ticks per quarter note (96 ticks per 4/4 bar):
+# Exactly represents Whole(96), Half(48), Quarter(24), Eighth(12), 16th(6), 32nd(3),
+# Dotted durations (72, 36, 18, 9), AND 8th-Triplets(8) & 16th-Triplets(4)!
+TICKS_PER_BEAT = 24
 
-PITCH_STEPS = [
-    ("C", ""), ("C", "#"), ("D", ""), ("D", "#"), ("E", ""), ("F", ""),
-    ("F", "#"), ("G", ""), ("G", "#"), ("A", ""), ("A", "#"), ("B", ""),
+# (ticks, GPIF NoteValue, is_dotted, tuplet_num, tuplet_den)
+TICK_TO_GPIF_RHYTHM: list[tuple[int, str, bool, int | None, int | None]] = [
+    (96, "Whole", False, None, None),
+    (72, "Half", True, None, None),
+    (48, "Half", False, None, None),
+    (36, "Quarter", True, None, None),
+    (24, "Quarter", False, None, None),
+    (18, "Eighth", True, None, None),
+    (12, "Eighth", False, None, None),
+    (9, "16th", True, None, None),
+    (8, "Eighth", False, 3, 2),   # 8th-note triplet (3 in the time of 2)
+    (6, "16th", False, None, None),
+    (4, "16th", False, 3, 2),     # 16th-note triplet
+    (3, "32nd", False, None, None),
 ]
 
 
 def _midi_to_pitch_xml(midi_num: int, octave_shift: int = 0) -> str:
+    pitch_steps = [
+        ("C", ""), ("C", "#"), ("D", ""), ("D", "#"), ("E", ""), ("F", ""),
+        ("F", "#"), ("G", ""), ("G", "#"), ("A", ""), ("A", "#"), ("B", ""),
+    ]
     m = max(0, min(127, int(midi_num)))
-    step, acc = PITCH_STEPS[m % 12]
+    step, acc = pitch_steps[m % 12]
     octave = (m // 12) - 1 + octave_shift
     acc_xml = f"<Accidental>{acc}</Accidental>" if acc else "<Accidental />"
     return f"<Pitch><Step>{step}</Step>{acc_xml}<Octave>{octave}</Octave></Pitch>"
 
 
-def _split_slots(n_slots: int) -> list[tuple[str, bool]]:
-    res: list[tuple[str, bool]] = []
-    rem = int(n_slots)
-    while rem > 0:
-        for slots, nv, dotted in SLOT_TO_GPIF_RHYTHM:
-            if slots <= rem:
-                res.append((nv, dotted))
-                rem -= slots
+def _split_ticks(
+    n_ticks: int,
+    prefer_tuplet: int | None = None,
+) -> list[tuple[str, bool, int | None, int | None]]:
+    """Decompose an integer tick duration (24 ticks/beat) into exact GPIF rhythm tokens."""
+    res: list[tuple[str, bool, int | None, int | None]] = []
+    rem = int(n_ticks)
+    if rem <= 0:
+        return res
+
+    # If explicitly tagged as a triplet/sextuplet note, check exact tuplet match first
+    if prefer_tuplet in (3, 6):
+        if rem == 8:
+            return [("Eighth", False, 3, 2)]
+        if rem == 4:
+            return [("16th", False, 3, 2)]
+        if rem == 16:
+            return [("Quarter", False, 3, 2)]
+
+    # Exact DP decomposition prefers non-tuplet rhythms unless remainder needs triplets
+    # First try clean non-tuplet greedy when divisible by 3 (standard binary/dotted grid)
+    if rem % 3 == 0:
+        binary_table = [r for r in TICK_TO_GPIF_RHYTHM if r[3] is None]
+        tmp = rem
+        parts: list[tuple[str, bool, int | None, int | None]] = []
+        while tmp > 0:
+            matched = False
+            for tks, nv, dot, tn, td in binary_table:
+                if tks <= tmp:
+                    parts.append((nv, dot, tn, td))
+                    tmp -= tks
+                    matched = True
+                    break
+            if not matched:
                 break
+        if tmp == 0:
+            return parts
+
+    # General exact greedy over full table (handles 8th/16th triplets cleanly!)
+    while rem > 0:
+        matched = False
+        for tks, nv, dot, tn, td in TICK_TO_GPIF_RHYTHM:
+            if tks <= rem:
+                res.append((nv, dot, tn, td))
+                rem -= tks
+                matched = True
+                break
+        if not matched:
+            # Handle tiny residual 1-2 ticks by rounding cleanly into a 32nd note
+            res.append(("32nd", False, None, None))
+            break
     return res
 
 
@@ -190,10 +241,13 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         playing_style = "StringedPick"
         transpose_oct = -1
         inst_set_xml = _pitched_instrument_set_xml(ts.role)
-        sound_path = "Stringed/Electric Guitars/Overdrive Guitar" if ts.role == "lead_guitar" else "Stringed/Electric Guitars/Distortion Guitar"
+        sound_path = (
+            "Stringed/Electric Guitars/Overdrive Guitar"
+            if ts.role == "lead_guitar"
+            else "Stringed/Electric Guitars/Distortion Guitar"
+        )
         bitset = "0" * len(low_to_high)
 
-    # Pan 0..16 -> 0.0..1.0
     pan_f = round(max(0.0, min(1.0, ts.pan / 16.0)), 2)
 
     return f"""<Track id="{t_idx}">
@@ -262,11 +316,20 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
 </Track>"""
 
 
-def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
+def write_band_gp(
+    band_score: BandScore,
+    out_path: str | Path,
+    legato_fill: bool = False,
+) -> Path:
     """
-    Compile BandScore into a native Guitar Pro 7/8 (.gp) file (ZIP + UTF-8 Content/score.gpif).
-    100% UTF-8 native (Chinese/Japanese titles & section markers never garble!),
-    fully compatible with TuxGuitar 1.6+ and Guitar Pro 7/8.
+    V0.8 Native Guitar Pro 7/8 (.gp) Compiler (ZIP + UTF-8 Content/score.gpif):
+    - 100% UTF-8 native (CJK titles & section markers never garble)
+    - 24-ticks/quarter rhythm engine: Whole, Half, Quarter, 8th, 16th, 32nd, dotted, AND 8th/16th Triplets!
+    - Faithful rest preservation by default (`legato_fill=False` never swallows staccato rests!)
+    - Full expressive GPIF techniques: Hammer-On/Pull-Off (`HopoOrigin`/`HopoDestination`),
+      Bend / Bend-Release / Pre-Bend, Natural/Pinch/Artificial Harmonics, all Slide types,
+      Vibrato, Palm Mute, Dead Note (X), Let Ring, Brush direction, Cross-bar Ties
+    - Dynamic per-bar `<Key>` signatures from `band_score.key_map`
     """
     out_file = Path(out_path).resolve()
     out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -275,20 +338,30 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
     total_bars = len(bars_meta) if bars_meta else max(1, band_score.grid.total_bars)
     base_tempo = max(40, min(300, int(round(band_score.grid.bpm))))
 
-    # Build Rhythm table dynamically
-    rhythm_map: dict[tuple[str, bool], int] = {}
+    # Build Rhythm table dynamically (key = (NoteValue, dotted, tuplet_num, tuplet_den))
+    rhythm_map: dict[tuple[str, bool, int | None, int | None], int] = {}
     rhythm_xmls: list[str] = []
 
-    def get_rhythm_id(note_val: str, dotted: bool) -> int:
-        key = (note_val, dotted)
+    def get_rhythm_id(
+        note_val: str,
+        dotted: bool,
+        tuplet_num: int | None = None,
+        tuplet_den: int | None = None,
+    ) -> int:
+        key = (note_val, dotted, tuplet_num, tuplet_den)
         if key not in rhythm_map:
             rid = len(rhythm_xmls)
             rhythm_map[key] = rid
             dot_xml = '<AugmentationDot count="1" />' if dotted else ""
-            rhythm_xmls.append(f'<Rhythm id="{rid}"><NoteValue>{note_val}</NoteValue>{dot_xml}</Rhythm>')
+            tup_xml = (
+                f'<PrimaryTuplet num="{tuplet_num}" den="{tuplet_den}" />'
+                if (tuplet_num and tuplet_den)
+                else ""
+            )
+            rhythm_xmls.append(f'<Rhythm id="{rid}"><NoteValue>{note_val}</NoteValue>{dot_xml}{tup_xml}</Rhythm>')
         return rhythm_map[key]
 
-    # Build Tempo Automations
+    # Build Tempo Automations & per-bar tick lengths
     tempo_autos: list[str] = [
         f"""<Automation>
 <Type>Tempo</Type>
@@ -299,7 +372,7 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
 <Value>{base_tempo} 2</Value>
 </Automation>"""
     ]
-    bar_slots_list: list[int] = []
+    bar_ticks_list: list[int] = []
     bar_ts_list: list[tuple[int, int]] = []
     last_tempo = base_tempo
 
@@ -313,7 +386,8 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
             cur_tempo = base_tempo
 
         bar_ts_list.append((ts_num, ts_den))
-        bar_slots_list.append(int(round(ts_num * (16 / ts_den))))
+        # Quarter-note beats in bar = ts_num * (4 / ts_den) -> ticks = beats * 24
+        bar_ticks_list.append(int(round(ts_num * (4.0 / ts_den) * TICKS_PER_BEAT)))
 
         if bar_idx > 1 and abs(cur_tempo - last_tempo) >= 4:
             tempo_autos.append(
@@ -354,7 +428,10 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
                 by_b[n.bar].append(n)
         track_bar_notes.append(by_b)
 
-    # Section labels by bar (UTF-8 Chinese/English cleanly supported!)
+    # Track cross-bar tie incoming keys: (track_idx, next_bar_num) -> set[(string_or_0, pitch)]
+    incoming_bar_ties: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
+
+    # Section labels by bar (UTF-8 Chinese/Japanese/English cleanly supported!)
     section_by_bar: dict[int, str] = {}
     for sec in band_score.sections:
         label = sec.label
@@ -379,6 +456,7 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
         is_tie_dest: bool,
         is_tie_orig: bool,
         part_i: int,
+        is_hopo_dest: bool = False,
     ) -> int:
         nonlocal next_note_id
         nid = next_note_id
@@ -419,25 +497,56 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
             if part_i == 0:
                 if ev.vibrato:
                     extras.append("<Vibrato>Slight</Vibrato>")
-                if ev.bend and ev.bend_semitones > 0:
-                    dest_val = 100 if ev.bend_semitones >= 0.85 else 50
+                if ev.hammer_pull:
+                    props.append('<Property name="HopoOrigin"><Enable /></Property>')
+                if is_hopo_dest:
+                    props.append('<Property name="HopoDestination"><Enable /></Property>')
+                if ev.harmonic in ("natural", "pinch", "artificial"):
+                    ht_map = {"natural": "Natural", "pinch": "Pinch", "artificial": "Artificial"}
+                    props.append(f'<Property name="HarmonicType"><HType>{ht_map[ev.harmonic]}</HType></Property>')
+                    props.append(f'<Property name="HarmonicFret"><HFret>{float(fret_val)}</HFret></Property>')
+                if ev.bend and (ev.bend_semitones > 0 or ev.bend_pre):
+                    semi = ev.bend_semitones if ev.bend_semitones > 0 else 1.0
+                    dest_val = int(round(semi * 100))
                     props.append('<Property name="Bended"><Enable /></Property>')
                     props.append('<Property name="BendOriginOffset"><Float>0</Float></Property>')
-                    props.append('<Property name="BendOriginValue"><Float>0</Float></Property>')
-                    if ev.bend_release:
-                        props.append('<Property name="BendMiddleOffset1"><Float>33</Float></Property>')
-                        props.append('<Property name="BendMiddleOffset2"><Float>66</Float></Property>')
-                        props.append(f'<Property name="BendMiddleValue"><Float>{dest_val}</Float></Property>')
-                        props.append('<Property name="BendDestinationOffset"><Float>100</Float></Property>')
-                        props.append('<Property name="BendDestinationValue"><Float>0</Float></Property>')
+                    if ev.bend_pre:
+                        props.append(f'<Property name="BendOriginValue"><Float>{dest_val}</Float></Property>')
+                        if ev.bend_release:
+                            props.append('<Property name="BendMiddleOffset1"><Float>50</Float></Property>')
+                            props.append('<Property name="BendMiddleOffset2"><Float>50</Float></Property>')
+                            props.append(f'<Property name="BendMiddleValue"><Float>{dest_val}</Float></Property>')
+                            props.append('<Property name="BendDestinationOffset"><Float>100</Float></Property>')
+                            props.append('<Property name="BendDestinationValue"><Float>0</Float></Property>')
+                        else:
+                            props.append('<Property name="BendMiddleOffset1"><Float>50</Float></Property>')
+                            props.append('<Property name="BendMiddleOffset2"><Float>50</Float></Property>')
+                            props.append(f'<Property name="BendMiddleValue"><Float>{dest_val}</Float></Property>')
+                            props.append('<Property name="BendDestinationOffset"><Float>100</Float></Property>')
+                            props.append(f'<Property name="BendDestinationValue"><Float>{dest_val}</Float></Property>')
                     else:
-                        props.append('<Property name="BendMiddleOffset1"><Float>50</Float></Property>')
-                        props.append('<Property name="BendMiddleOffset2"><Float>50</Float></Property>')
-                        props.append(f'<Property name="BendMiddleValue"><Float>{dest_val}</Float></Property>')
-                        props.append('<Property name="BendDestinationOffset"><Float>100</Float></Property>')
-                        props.append(f'<Property name="BendDestinationValue"><Float>{dest_val}</Float></Property>')
+                        props.append('<Property name="BendOriginValue"><Float>0</Float></Property>')
+                        if ev.bend_release:
+                            props.append('<Property name="BendMiddleOffset1"><Float>33</Float></Property>')
+                            props.append('<Property name="BendMiddleOffset2"><Float>66</Float></Property>')
+                            props.append(f'<Property name="BendMiddleValue"><Float>{dest_val}</Float></Property>')
+                            props.append('<Property name="BendDestinationOffset"><Float>100</Float></Property>')
+                            props.append('<Property name="BendDestinationValue"><Float>0</Float></Property>')
+                        else:
+                            props.append('<Property name="BendMiddleOffset1"><Float>50</Float></Property>')
+                            props.append('<Property name="BendMiddleOffset2"><Float>50</Float></Property>')
+                            props.append(f'<Property name="BendMiddleValue"><Float>{dest_val}</Float></Property>')
+                            props.append('<Property name="BendDestinationOffset"><Float>100</Float></Property>')
+                            props.append(f'<Property name="BendDestinationValue"><Float>{dest_val}</Float></Property>')
                 if ev.slide and ev.slide_type:
-                    flag_map = {"shift": 1, "legato": 2, "into_below": 16, "into_above": 32}
+                    flag_map = {
+                        "shift": 1,
+                        "legato": 2,
+                        "out_down": 4,
+                        "out_up": 8,
+                        "into_below": 16,
+                        "into_above": 32,
+                    }
                     fl = flag_map.get(ev.slide_type, 1)
                     props.append(f'<Property name="Slide"><Flags>{fl}</Flags></Property>')
 
@@ -454,11 +563,11 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
         )
         return nid
 
-    def emit_rest_beats(n_slots: int) -> list[int]:
+    def emit_rest_beats(n_ticks: int) -> list[int]:
         nonlocal next_beat_id
         ids: list[int] = []
-        for nv, dotted in _split_slots(n_slots):
-            rid = get_rhythm_id(nv, dotted)
+        for nv, dotted, tn, td in _split_ticks(n_ticks):
+            rid = get_rhythm_id(nv, dotted, tn, td)
             bid = next_beat_id
             next_beat_id += 1
             beats_xml.append(f'<Beat id="{bid}"><Dynamic>MF</Dynamic><Rhythm ref="{rid}" /></Beat>')
@@ -469,7 +578,7 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
     for bar_i in range(total_bars):
         bar_num = bar_i + 1
         ts_num, ts_den = bar_ts_list[bar_i]
-        bar_slots = bar_slots_list[bar_i]
+        bar_ticks = bar_ticks_list[bar_i]
         bar_ids_for_mb: list[str] = []
 
         for t_idx, ts in enumerate(band_score.tracks):
@@ -481,54 +590,86 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
             next_voice_id += 1
 
             bar_notes = track_bar_notes[t_idx].get(bar_num, [])
-            by_slot: dict[int, list[NoteEvent]] = defaultdict(list)
+            by_tick: dict[int, list[NoteEvent]] = defaultdict(list)
             for n in bar_notes:
-                slot = int(round((n.beat_pos or 0.0) * 4))
-                slot = max(0, min(bar_slots - 1, slot))
-                by_slot[slot].append(n)
+                tk = int(round((n.beat_pos or 0.0) * TICKS_PER_BEAT))
+                tk = max(0, min(bar_ticks - 3, tk))
+                by_tick[tk].append(n)
 
             voice_beat_ids: list[int] = []
-            if not by_slot:
-                voice_beat_ids.extend(emit_rest_beats(bar_slots))
+            if not by_tick:
+                voice_beat_ids.extend(emit_rest_beats(bar_ticks))
             else:
-                onset_slots = sorted(by_slot.keys())
+                onset_ticks = sorted(by_tick.keys())
                 cursor = 0
-                for idx_s, slot in enumerate(onset_slots):
-                    if slot > cursor:
-                        voice_beat_ids.extend(emit_rest_beats(slot - cursor))
-                        cursor = slot
+                pending_hopo_strings: set[int] = set()
+                in_ties = incoming_bar_ties.get((t_idx, bar_num), set())
 
-                    next_slot = onset_slots[idx_s + 1] if idx_s + 1 < len(onset_slots) else bar_slots
-                    avail = max(1, next_slot - slot)
-                    evs = by_slot[slot]
+                for idx_s, tick in enumerate(onset_ticks):
+                    if tick > cursor:
+                        voice_beat_ids.extend(emit_rest_beats(tick - cursor))
+                        cursor = tick
+                        pending_hopo_strings.clear()
+
+                    next_tick = onset_ticks[idx_s + 1] if idx_s + 1 < len(onset_ticks) else bar_ticks
+                    avail = max(3, next_tick - tick)
+                    evs = by_tick[tick]
 
                     if ts.is_percussion:
-                        desired_slots = min(avail, 2)
+                        desired_ticks = min(avail, 12)  # crisp 8th-note default for percussion
                     else:
                         max_dur_beats = max((e.duration_beats or 0.5) for e in evs)
-                        desired_slots = max(1, min(avail, int(round(max_dur_beats * 4))))
-                        # Legato gap-closing: if tiny <= 2-slot (eighth) rest separates continuous notes,
-                        # extend note cleanly to next onset so the score stays readable without micro-rest clutter!
-                        if (avail - desired_slots) <= 2 and desired_slots >= 2:
-                            desired_slots = avail
+                        raw_ticks = int(round(max_dur_beats * TICKS_PER_BEAT))
+                        desired_ticks = max(3, min(avail, raw_ticks))
+                        if legato_fill and (avail - desired_ticks) <= 12 and desired_ticks >= 12:
+                            desired_ticks = avail
 
-                    parts = _split_slots(desired_slots)
-                    for part_i, (nv, dotted) in enumerate(parts):
-                        rid = get_rhythm_id(nv, dotted)
+                    tuplet_hint = next((e.tuplet for e in evs if e.tuplet in (3, 6)), None)
+                    parts = _split_ticks(desired_ticks, prefer_tuplet=tuplet_hint)
+
+                    for part_i, (nv, dotted, tn, td) in enumerate(parts):
+                        rid = get_rhythm_id(nv, dotted, tn, td)
                         bid = next_beat_id
                         next_beat_id += 1
 
-                        is_tie_dest = part_i > 0
-                        is_tie_orig = part_i < len(parts) - 1
-
+                        is_last_part = (part_i == len(parts) - 1)
                         note_ids: list[str] = []
                         used_strings: set[int] = set()
+                        next_hopo_strings: set[int] = set()
+
                         for ev in evs:
                             if not ts.is_percussion and ts.role != "keyboard":
                                 if ev.string is None or ev.fret is None or ev.string in used_strings:
                                     continue
                                 used_strings.add(ev.string)
-                            note_ids.append(str(emit_note(ev, ts, is_tie_dest, is_tie_orig, part_i)))
+
+                            tie_key = (int(ev.string or 0), int(ev.pitch))
+                            cross_in = (tick == 0 and part_i == 0 and tie_key in in_ties)
+                            is_tie_dest = (part_i > 0) or cross_in
+
+                            cross_out = False
+                            if is_last_part and (tick + desired_ticks >= bar_ticks) and bar_num < total_bars:
+                                raw_end_ticks = tick + int(round((ev.duration_beats or 0.5) * TICKS_PER_BEAT))
+                                if ev.tie_to_next or raw_end_ticks > bar_ticks:
+                                    cross_out = True
+                                    incoming_bar_ties[(t_idx, bar_num + 1)].add(tie_key)
+                            is_tie_orig = (not is_last_part) or cross_out
+
+                            is_hopo_dest = bool(
+                                part_i == 0
+                                and not ts.is_percussion
+                                and ts.role != "keyboard"
+                                and ev.string in pending_hopo_strings
+                            )
+                            if part_i == 0 and ev.hammer_pull and ev.string is not None:
+                                next_hopo_strings.add(ev.string)
+
+                            note_ids.append(
+                                str(emit_note(ev, ts, is_tie_dest, is_tie_orig, part_i, is_hopo_dest=is_hopo_dest))
+                            )
+
+                        if part_i == 0:
+                            pending_hopo_strings = next_hopo_strings
 
                         b_props: list[str] = []
                         if part_i == 0 and not ts.is_percussion and ts.role != "keyboard":
@@ -544,10 +685,11 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
                         )
                         voice_beat_ids.append(bid)
 
-                    cursor += desired_slots
-                    if cursor < next_slot:
-                        voice_beat_ids.extend(emit_rest_beats(next_slot - cursor))
-                        cursor = next_slot
+                    cursor += desired_ticks
+                    if cursor < next_tick:
+                        voice_beat_ids.extend(emit_rest_beats(next_tick - cursor))
+                        cursor = next_tick
+                        pending_hopo_strings.clear()
 
             voices_xml.append(f'<Voice id="{voice_id}"><Beats>{" ".join(str(x) for x in voice_beat_ids)}</Beats></Voice>')
             clef = "Neutral" if ts.is_percussion else ("F4" if ts.role == "bass" else "G2")
@@ -556,9 +698,15 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
         sec_xml = ""
         if bar_num in section_by_bar:
             sec_xml = f"<Section><Letter /><Text>{escape(section_by_bar[bar_num])}</Text></Section>"
+
+        # Dynamic per-bar key signature from score.key_map (supports mid-song modulations!)
+        kr, km = key_for_bar(bar_num, band_score.key_map, fallback_root="C", fallback_mode="major")
+        acc_count, gpif_mode = key_to_gpif_signature(kr, km)
+        transpose_as = "Flats" if acc_count < 0 else "Sharps"
+
         master_bars_xml.append(
             f"""<MasterBar>
-<Key><AccidentalCount>0</AccidentalCount><Mode>Major</Mode><TransposeAs>Sharps</TransposeAs></Key>
+<Key><AccidentalCount>{acc_count}</AccidentalCount><Mode>{gpif_mode}</Mode><TransposeAs>{transpose_as}</TransposeAs></Key>
 <Time>{ts_num}/{ts_den}</Time>
 {sec_xml}
 <Bars>{" ".join(bar_ids_for_mb)}</Bars>
@@ -580,7 +728,7 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
 <Music />
 <WordsAndMusic />
 <Copyright />
-<Tabber>Band Tab AI V4</Tabber>
+<Tabber>Band Tab AI v0.8</Tabber>
 <Instructions />
 <Notices />
 </Score>
@@ -616,7 +764,6 @@ def write_band_gp(band_score: BandScore, out_path: str | Path) -> Path:
 </GPIF>
 """
 
-    # Validate well-formed XML before zipping
     ET.fromstring(gpif_xml.encode("utf-8"))
 
     meta = json.dumps({"hasAudio": False, "version": "1.0.0"}, indent=4) + "\n"

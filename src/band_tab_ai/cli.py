@@ -10,10 +10,16 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from .articulation import detect_lead_expressive_techniques, rearticulate_rhythm_strums
+from .articulation import articulate_band_score, detect_lead_expressive_techniques, rearticulate_rhythm_strums
 from .audition import run_audition
 from .evaluator import evaluate_against_reference_gp, evaluate_self_audio_loop
-from .fretboard import detect_best_guitar_tuning, solve_track_fretboard, suggest_best_capo
+from .fretboard import (
+    detect_best_guitar_tuning,
+    solve_track_fingering,
+    solve_track_fretboard,
+    suggest_best_capo,
+)
+from .gate import GateThresholds, run_quality_gate
 from .gp5_writer import write_band_gp5
 from .gp_writer import write_band_gp
 from .harness_setup import SUPPORTED_HARNESSES, install_harness_pack
@@ -22,6 +28,7 @@ from .microscope import (
     ensure_44k_wav,
     extract_clean_drums_track,
     render_pure_lead_pack,
+    render_zoom_microscope,
     validate_gp_file,
 )
 from .models_setup import download_all_models
@@ -32,13 +39,13 @@ from .paths import (
     get_roformer_dir,
     get_yourmt3_ckpt,
 )
-from .schema import BandScore, NAMED_GUITAR_TUNINGS, save_json
+from .schema import BandScore, KeySegment, NAMED_GUITAR_TUNINGS, save_json
 from .separate import DEFAULT_ROFORMER_MODEL, separate_song
 from .techniques import analyze_guitar_techniques_with_gemini
 from .transcribe import estimate_beat_grid, transcribe_all_stems
 
 app = typer.Typer(
-    help="band-tab-ai v0.6: Agent-Native J-Pop / J-Rock Band Score Transcriber (.gp) with 3-Channel Microscope & Self-Audition Residual Loop"
+    help="band-tab-ai v0.8: Agent-Native J-Pop / J-Rock Band Score Transcriber (.gp) with Dynamic Key-Map, Zoom Microscope, Biomechanical Zero-Drop Fingering, Articulation & Hard Quality Gate"
 )
 console = Console()
 
@@ -106,14 +113,33 @@ def inspect_song(
         save_json(grid, grid_path)
     console.print(f"Grid: [bold green]{grid.bpm} BPM[/bold green] | {grid.total_bars} bars | first_db={grid.first_downbeat_sec}s")
 
-    console.rule("[bold cyan]3/4 Second-Stage Guitar Pan Split & 3-Channel Full-Range (E2-E5) Microscope[/bold cyan]")
-    pack = render_pure_lead_pack(work_dir=work, bars_per_image=bars_per_image, channels=channels)
+    console.rule("[bold cyan]3/4 Second-Stage Guitar Pan Split, Key-Map, Bleed/Diff Scan & Full-Range (E2-E5) Microscope[/bold cyan]")
+    pack = render_pure_lead_pack(
+        work_dir=work,
+        bars_per_image=bars_per_image,
+        channels=channels,
+        source_audio_wav=wav_44k,
+    )
     (work / "microscope_manifest.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    console.print(f"  • Pan RMS (L / C / R): [cyan]{pack['pan_info']['rms_L']} / {pack['pan_info']['rms_C']} / {pack['pan_info']['rms_R']}[/cyan]")
+    console.print(
+        f"  • Pan RMS (L / C / R): [cyan]{pack['pan_info']['rms_L']} / {pack['pan_info']['rms_C']} / {pack['pan_info']['rms_R']}[/cyan] "
+        f"| Bound Lead Channel: [bold yellow]{pack['recommended_lead_channel']}[/bold yellow]"
+    )
+    km_str = ", ".join(f"B{k['start_bar']}-{k['end_bar']}:{k['key_root']} {k['mode']}" for k in pack["key_map"])
+    console.print(f"  • Dynamic Key Map (HMM): [bold magenta]{km_str}[/bold magenta]")
+    trec = pack["tuning_recommendation"]
+    console.print(f"  • Pre-Transcription Tuning/Capo Hint: [yellow]{trec['recommended_tuning']}[/yellow] (Capo {trec['recommended_capo']})")
+    cc = pack["click_check"]
+    console.print(f"  • Grid Click-Check: [cyan]{cc['downbeat_alignment_pct']}%[/cyan] ({cc['status']}) -> {cc['click_mp3'] or cc['click_wav']}")
+    if pack["vocal_bleed_bars"]:
+        console.print(f"  • Vocal Bleed Warning Bars ({len(pack['vocal_bleed_bars'])}): [yellow]{pack['vocal_bleed_bars'][:16]}[/yellow]")
+    diff_warns = [d for d in pack["section_differences"] if d["differing_bars"]]
+    if diff_warns:
+        console.print(f"  • Section Diff Alerts ({len(diff_warns)} repeated pairs have non-identical bars — do NOT blind copy-paste!)")
     for sname, sinfo in pack["stem_presence"].items():
         console.print(f"  • Stem scan [{sname}]: full_rms={sinfo['full_rms']} | active={sinfo['active_windows'] or 'none'}")
-    console.print(f"  • Pure-Lead CQT PNGs ({pack['png_count']}): [green]{work / 'microscope_pack'}[/green]")
+    console.print(f"  • Pure-Lead CQT+F0 PNGs ({pack['png_count']}): [green]{work / 'microscope_pack'}[/green]")
     console.print(f"  • Bass Roots Table: [green]{pack['bass_roots_txt']}[/green]")
     console.print(f"  • Pure-Lead Ridges: [green]{pack['pure_lead_ridges_txt']}[/green]")
 
@@ -147,6 +173,173 @@ def init_harness(
         console.print(f"  • {p}")
 
 
+@app.command("zoom")
+def zoom_microscope(
+    work_dir: Path = typer.Argument(..., exists=True, help="Workspace directory produced by `inspect`"),
+    bars: str = typer.Option(..., "--bars", "-b", help="Bar range to zoom into, e.g. '59-62' or '12'"),
+    channel: str = typer.Option("auto", "--channel", "-c", help="Target channel: auto, center, hard_l, hard_r, mixed"),
+    subdiv: int = typer.Option(16, "--subdiv", "-s", help="Grid subdivision per bar: 16 (16th notes), 12 (8th triplets), or 8"),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON zoom table"),
+) -> None:
+    """
+    On-Demand High-Resolution Zoom Microscope (2-4 bars): 16th-note / triplet grid, 5-cent F0 contour,
+    high-freq pick-attack flux, and per-slot numeric table for fast solos, bends & chromatic runs.
+    """
+    if "-" in bars:
+        p0, p1 = bars.split("-", 1)
+        b0, b1 = int(p0.strip()), int(p1.strip())
+    else:
+        b0 = b1 = int(bars.strip())
+
+    res = render_zoom_microscope(work_dir=work_dir, bar_start=b0, bar_end=b1, channel=channel, subdiv=subdiv)
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    console.print(f"[bold green]Zoom Microscope ({res['bars']}, {res['lead_channel']}, 1/{res['subdiv']}):[/bold green]")
+    console.print(f"  • PNG: [cyan]{res['zoom_png']}[/cyan]")
+    console.print(f"  • Table ({res['active_slots']} active slots): [cyan]{res['zoom_table_txt']}[/cyan]")
+
+
+@app.command("articulate")
+def articulate_score(
+    band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
+    work_dir: Optional[Path] = typer.Option(None, "--work-dir", "-w", help="Workspace containing stems/ and pan_stems/"),
+    out_json: Optional[Path] = typer.Option(None, "--out", "-o", help="Optional output JSON path (defaults to overwriting input)"),
+    channel: str = typer.Option("auto", "--channel", "-c", help="Lead stem channel: auto, center, hard_l, hard_r, mixed"),
+    confidence: float = typer.Option(0.80, "--confidence", help="Auto-apply confidence threshold (0.55..0.95)"),
+    merge_bends: bool = typer.Option(True, "--merge-bends/--no-merge-bends", help="Auto-merge consecutive split 2-note bends"),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON articulation report"),
+) -> None:
+    """
+    Acoustic Expressive Technique Detector: inspects isolated guitar stems at transcribed note windows
+    for Bends/Pre-bends/Releases, Slides, Hammer-On/Pull-Off, Vibrato, Palm Mute & Dead Notes.
+    """
+    bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
+    wdir = (work_dir or band_score_json.parent).resolve()
+    updated, report = articulate_band_score(
+        score=bs,
+        work_dir=wdir,
+        lead_channel=channel,
+        apply_confidence=confidence,
+        merge_split_bends=merge_bends,
+    )
+    target = (out_json or band_score_json).resolve()
+    save_json(updated, target)
+    (wdir / "articulation_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return
+    console.rule(f"[bold cyan]Acoustic Articulation Report ({report['lead_channel']})[/bold cyan]")
+    console.print(
+        f"  • Auto-applied (conf >= {confidence}): [bold green]{report['applied_count']}[/bold green] "
+        f"(merged split bends: {report['merged_split_bends']})"
+    )
+    console.print(f"  • Medium-confidence review candidates: [yellow]{report['review_candidate_count']}[/yellow]")
+    console.print(f"  • Saved updated score: [green]{target}[/green]")
+
+
+@app.command("fingering")
+def solve_fingering(
+    band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
+    out_json: Optional[Path] = typer.Option(None, "--out", "-o", help="Optional output JSON path (defaults to overwriting input)"),
+    preserve_all: bool = typer.Option(True, "--preserve-all/--allow-prune", help="Zero-Drop mode (default True: never delete notes!)"),
+    max_span: int = typer.Option(4, "--max-span", help="Max fret span in low/mid neck (default 4)"),
+    high_fret_span: int = typer.Option(5, "--high-fret-span", help="Max fret span above fret 12 (default 5)"),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON biomechanical report"),
+) -> None:
+    """
+    Zero-Drop Biomechanical Fretboard Solver: solves string/fret assignments using real 648mm fret geometry,
+    4-finger + barre assignment, millisecond hand-shift feasibility, and same-string H/P & slide locking.
+    """
+    bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
+    new_tracks = []
+    reports = {}
+    for t in bs.tracks:
+        solved_t, rep = solve_track_fingering(
+            t,
+            sections=bs.sections,
+            preserve_all_notes=preserve_all,
+            bpm=bs.grid.bpm,
+            max_span=max_span,
+            high_fret_max_span=high_fret_span,
+        )
+        new_tracks.append(solved_t)
+        if not t.is_percussion and t.role != "keyboard":
+            reports[t.name] = rep
+
+    bs.tracks = new_tracks
+    target = (out_json or band_score_json).resolve()
+    save_json(bs, target)
+
+    if as_json:
+        print(json.dumps(reports, indent=2, ensure_ascii=False))
+        return
+    console.rule("[bold cyan]Zero-Drop Biomechanical Fingering Report[/bold cyan]")
+    for tname, rep in reports.items():
+        console.print(
+            f"  • [bold]{tname}[/bold]: notes={rep['notes_in']}->{rep['notes_out']} (zero_drop={rep['zero_drop']}) | "
+            f"unplayable={rep['unplayable_voicing_count']} | too_fast_shifts={rep['impossible_transition_count']} | "
+            f"max_span={rep['max_span_frets']}f ({rep['max_span_mm']}mm) | box_stay={rep['position_box_stay_pct']}%"
+        )
+        if rep.get("tuning_suggestions"):
+            console.print(f"    [yellow]Hints:[/yellow] {rep['tuning_suggestions']}")
+    console.print(f"  • Saved solved score: [green]{target}[/green]")
+
+
+@app.command("gate")
+def quality_gate(
+    band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
+    work_dir: Optional[Path] = typer.Option(None, "--work-dir", "-w", help="Workspace containing stems/, pan_stems/, key_map.json"),
+    gp_file: Optional[Path] = typer.Option(None, "--gp", help="Optional compiled .gp file to validate"),
+    key_root: str = typer.Option("C", "--key", help="Fallback musical key root if key_map is absent"),
+    mode: str = typer.Option("major", "--mode", help="Fallback scale mode: major or minor"),
+    channel: str = typer.Option("auto", "--channel", "-c", help="Lead channel override: auto, center, hard_l, hard_r, mixed"),
+    config: Optional[Path] = typer.Option(None, "--config", help="Optional JSON file overriding GateThresholds"),
+    warn_only: bool = typer.Option(False, "--warn-only", help="Exit 0 even on FAIL (useful while calibrating thresholds)"),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON gate report"),
+) -> None:
+    """
+    Configurable Hard Acceptance Quality Gate (P0 Blockers + P1 Quantitative Thresholds):
+    Exits 0 on PASS, 1 on FAIL, with a prioritized bar-by-bar `fix_list`.
+    """
+    bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
+    wdir = (work_dir or band_score_json.parent).resolve()
+    thresholds = (
+        GateThresholds.model_validate_json(config.read_text(encoding="utf-8"))
+        if config and config.exists()
+        else GateThresholds()
+    )
+    report = run_quality_gate(
+        score=bs,
+        work_dir=wdir if wdir.exists() else None,
+        gp_file=gp_file,
+        thresholds=thresholds,
+        key_root=key_root,
+        mode=mode,
+        lead_channel=channel,
+    )
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        status_color = "bold green" if report["status"] == "PASS" else "bold red"
+        console.rule(f"[{status_color}]Quality Gate: {report['status']}[/{status_color}]")
+        for b in report["p0_blockers"]:
+            mark = "[green]PASS[/green]" if b["passed"] else ("[yellow]WARN[/yellow]" if not b["enforced"] else "[red]FAIL[/red]")
+            console.print(f"  [P0] {mark} {b['id']}: {b['detail']}")
+        for m in report["p1_metrics"]:
+            mark = "[green]PASS[/green]" if m["passed"] else "[red]FAIL[/red]"
+            console.print(f"  [P1] {mark} {m['id']}: {m['value']} (target {m['threshold']}) — {m['detail']}")
+        if report["fix_list"]:
+            console.print(f"\n  [bold yellow]Prioritized Fix List ({len(report['fix_list'])} items):[/bold yellow]")
+            for item in report["fix_list"][:12]:
+                loc = f"B{item['bar']}.{item['beat']}" if "bar" in item else "Global"
+                console.print(f"    • [{item['severity']}][{item['category']}] {loc}: {item['detail']}")
+
+    if report["status"] != "PASS" and not warn_only:
+        raise typer.Exit(code=1)
+
+
 @app.command("audition")
 def audition_score(
     band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
@@ -154,12 +347,13 @@ def audition_score(
     top_k: int = typer.Option(4, "--top-k", help="Number of highest-residual windows to export for A/B review"),
     window_bars: int = typer.Option(4, "--window-bars", help="Window size in bars for residual ranking"),
     bars: Optional[str] = typer.Option(None, "--bars", help="Optional explicit bar range to export A/B clip, e.g. '2-9'"),
+    channel: str = typer.Option("auto", "--channel", "-c", help="Lead channel override: auto, center, hard_l, hard_r, mixed"),
     as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON report (including Missing/Extra per-beat diagnostics)"),
 ) -> None:
     """
     Agent Self-Audition & Residual Critique: synthesize BandScore (zero external dependencies),
-    rank Top-K highest-mismatch bars, output per-beat Missing/Extra note diagnostics, render
-    residual_overview.png, and export Stereo A/B (L=Original, R=Synth) + Sequential clips.
+    rank Top-K highest-mismatch bars, output per-beat Missing/Extra note diagnostics & Onset F1,
+    render residual_overview.png, and export Stereo A/B + Sequential clips.
     """
     bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
     wdir = (work_dir or band_score_json.parent).resolve()
@@ -175,16 +369,23 @@ def audition_score(
         top_k_windows=top_k,
         window_bars=window_bars,
         explicit_range=explicit_range,
+        lead_channel=channel,
     )
     if as_json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return
 
-    console.rule("[bold cyan]Agent Self-Audition & Spectral Residual Report[/bold cyan]")
+    console.rule(f"[bold cyan]Agent Self-Audition & Spectral Residual Report ({report['lead_channel']})[/bold cyan]")
     if report["mean_lead_exact_cqt_pct"] is not None:
-        console.print(f"  • Mean Lead Synth vs Center Stem (Exact-Pitch CQT): [bold green]{report['mean_lead_exact_cqt_pct']}%[/bold green]")
+        console.print(f"  • Mean Lead Synth vs Bound Stem (Exact-Pitch CQT): [bold green]{report['mean_lead_exact_cqt_pct']}%[/bold green]")
     if report["mean_guitars_exact_cqt_pct"] is not None:
         console.print(f"  • Mean Guitars Synth vs Guitar Stem (Exact-Pitch CQT): [cyan]{report['mean_guitars_exact_cqt_pct']}%[/cyan]")
+    gsm = report.get("global_slot_metrics")
+    if gsm:
+        console.print(
+            f"  • Anti-Goodhart Slot Metrics: Missing=[yellow]{gsm['missing_rate_pct']}%[/yellow] | "
+            f"Extra=[yellow]{gsm['extra_rate_pct']}%[/yellow] | Onset F1=[cyan]{gsm['onset_f1_pct']}%[/cyan]"
+        )
     console.print(f"  • Synthesized WAVs: [green]{wdir / 'audition'}[/green]")
     if report["residual_overview_png"]:
         console.print(f"  • Residual Overview PNG: [green]{report['residual_overview_png']}[/green]")
@@ -206,18 +407,27 @@ def audition_score(
 def audit_score(
     band_score_json: Path = typer.Argument(..., exists=True, help="Path to structured band_score.json"),
     work_dir: Optional[Path] = typer.Option(None, "--work-dir", "-w", help="Workspace containing stems/ and pan_stems/"),
-    key_root: str = typer.Option("C", "--key", help="Expected musical key root (e.g. C, G, D, Eb)"),
-    mode: str = typer.Option("major", "--mode", help="Scale mode: major or minor"),
+    key_root: str = typer.Option("C", "--key", help="Fallback musical key root (e.g. C, G, D, Eb) if key_map absent"),
+    mode: str = typer.Option("major", "--mode", help="Fallback scale mode: major or minor"),
+    channel: str = typer.Option("auto", "--channel", "-c", help="Lead channel override: auto, center, hard_l, hard_r, mixed"),
     gp_file: Optional[Path] = typer.Option(None, "--gp", help="Optional .gp file to validate XML/ZIP integrity"),
 ) -> None:
     """
-    V5 Hard-Gate Quality Audit: diatonic key purity, Lead-vs-Rhythm half-step clash audit,
-    Lead-only exact-pitch CQT hit ratio + cyan-box overlay PNGs, and .gp XML integrity check.
+    V0.8 J-Rock Smart Quality Audit: dynamic local-key purity with chromatic/borrowed/passing whitelist,
+    +12/+19st distortion harmonic ghost detection, Lead-vs-Rhythm half-step clash audit,
+    dynamic-channel Lead-only exact-pitch CQT hit ratio + cyan-box overlays, and .gp XML check.
     """
     bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
     wdir = (work_dir or band_score_json.parent).resolve()
     pan_dir = wdir / "pan_stems"
     ov_dir = wdir / "audit_overlays"
+
+    km_override = bs.key_map or None
+    if not km_override and (wdir / "key_map.json").exists():
+        try:
+            km_override = [KeySegment.model_validate(x) for x in json.loads((wdir / "key_map.json").read_text(encoding="utf-8"))]
+        except Exception:
+            km_override = None
 
     ranges = [
         (1, min(8, bs.grid.total_bars), "Intro_B1_8"),
@@ -232,13 +442,21 @@ def audit_score(
         pan_stems_dir=pan_dir if pan_dir.exists() else None,
         overlay_dir=ov_dir if pan_dir.exists() else None,
         overlay_ranges=ranges,
+        key_map=km_override,
+        lead_channel=channel,
     )
     (wdir / "audit_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    console.rule(f"[bold cyan]V5 Quality Audit ({report['key']})[/bold cyan]")
-    console.print(f"  • Non-diatonic Lead notes: [yellow]{report['non_diatonic_lead_count']}[/yellow]")
-    if report["non_diatonic_lead"]:
-        console.print(f"    {report['non_diatonic_lead'][:15]}")
+    jc = report["jrock_harmony_audit"]
+    console.rule(f"[bold cyan]V0.8 J-Rock Quality Audit ({report['key']} | channel={report['lead_channel']})[/bold cyan]")
+    console.print(
+        f"  • Non-diatonic Lead notes: {report['non_diatonic_lead_count']} "
+        f"([green]{jc['legitimate_count']} legitimate J-Rock idioms[/green] | "
+        f"[red]{jc['unexplained_count']} unexplained[/red] | "
+        f"[yellow]{jc['harmonic_ghost_count']} harmonic ghost suspects[/yellow])"
+    )
+    if jc["unexplained"]:
+        console.print(f"    Unexplained: {jc['unexplained'][:12]}")
     console.print(f"  • Lead-vs-Rhythm half-step clash bars: [yellow]{report['half_step_clash_bar_count']}[/yellow]")
     for lbl, info in report["lead_cqt_hits"].items():
         console.print(f"  • Lead-Only Exact-Pitch CQT [{lbl}]: [bold green]{info['hit_ratio_pct']}%[/bold green] ({info['note_count']} notes) -> {info['overlay_png']}")
@@ -257,14 +475,18 @@ def audit_score(
 def compile_from_json(
     band_score_json: Path = typer.Argument(..., exists=True, help="Path to band_score.json"),
     out_file: Path = typer.Option(..., "--out", "-o", help="Output .gp (recommended) or .gp5 file path"),
-    re_solve_fretboard: bool = typer.Option(False, "--solve/--no-solve", help="Re-run DP fretboard solver (default False preserves handcrafted fingerings)"),
+    re_solve_fretboard: bool = typer.Option(False, "--solve/--no-solve", help="Re-run Zero-Drop biomechanical fretboard solver before compiling"),
+    legato_fill: bool = typer.Option(False, "--legato-fill/--faithful-rests", help="Keep exact rests (default False) or fill tiny <=8th gaps"),
 ) -> None:
     """Fast (<1s) compile of structured band_score.json into native UTF-8 .gp or .gp5."""
     bs = BandScore.model_validate_json(band_score_json.read_text(encoding="utf-8"))
     if re_solve_fretboard:
-        bs.tracks = [solve_track_fretboard(t, bs.sections) for t in bs.tracks]
+        bs.tracks = [solve_track_fingering(t, bs.sections, preserve_all_notes=True, bpm=bs.grid.bpm)[0] for t in bs.tracks]
         save_json(bs, band_score_json)
-    out = _write_score_file(bs, out_file.resolve())
+    if out_file.suffix.lower() == ".gp5":
+        out = write_band_gp5(bs, out_file.resolve())
+    else:
+        out = write_band_gp(bs, out_file.resolve(), legato_fill=legato_fill)
     if out.suffix.lower() == ".gp":
         v = validate_gp_file(out)
         console.print(f"[bold green]Compiled & validated native .gp:[/bold green] {out} ({v['master_bars']} bars, {v['notes']} notes)")
