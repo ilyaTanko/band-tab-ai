@@ -1,12 +1,14 @@
 """
-V0.8 Configurable Hard Acceptance Quality Gate (`band-tab-ai gate`):
-Runs objective P0 blockers (must-pass structural, biomechanical & harmonic rules) and
-tunable P1 quantitative thresholds (exact-pitch CQT, missing/extra/onset F1, bass root
-alignment, rapid-jump & position-box ergonomics) and emits a deterministic PASS/FAIL
-report plus a prioritized bar-by-bar `fix_list`.
+V0.9 Low-False-Positive Quality Gate (`band-tab-ai gate`):
+Runs objective P0 blockers (UTF-8 GPIF XML integrity, zero unplayable voicings, zero impossible
+hand shifts, valid technique physics, J-Rock harmony & clash checks) and CAGED ergonomic P1
+guardrails (`rapid_jump_gt6_pct`, `position_box_stay_pct`).
 
-All thresholds live in `GateThresholds` and can be calibrated via `--config gate_config.json`
-or CLI flags as real-world J-Rock songs are benchmarked!
+Audio-referenced CQT / slot metrics (`lead_exact_cqt_mean_pct`, `missing_rate_pct`, `extra_rate_pct`,
+`onset_f1_pct`, `bass_root_align_pct`) are reported as non-blocking advisory diagnostics by default
+(`enforce_audio_heuristics=False`) so noisy DSP peak-picking never triggers false FAILs on clean,
+ear-verified LLM transcriptions. Pass `--strict-audio` (or set `enforce_audio_heuristics=True`)
+if you want heuristic audio metrics enforced as hard blockers.
 """
 from __future__ import annotations
 
@@ -42,14 +44,17 @@ class GateThresholds(BaseModel):
     max_fret_span: int = 4
     high_fret_max_span: int = 5
 
-    # P1 Quantitative Thresholds (mutually balancing Precision / Recall / Onset / Ergonomics)
+    # P1 Ergonomic Guardrails (always enforced on string tracks)
+    max_rapid_jump_pct: float = 2.0
+    min_position_box_stay_pct: float = 85.0
+
+    # P1 Advisory Audio Heuristics (reported for diagnosis; non-blocking unless enforce_audio_heuristics=True)
+    enforce_audio_heuristics: bool = False
     min_lead_cqt_mean_pct: float = 85.0
     max_missing_rate_pct: float = 12.0
     max_extra_rate_pct: float = 10.0
     min_onset_f1_pct: float = 70.0
     min_bass_root_align_pct: float = 90.0
-    max_rapid_jump_pct: float = 2.0
-    min_position_box_stay_pct: float = 85.0
 
 
 def _compute_bass_root_alignment(score: BandScore, bass_wav: Path) -> float | None:
@@ -299,10 +304,11 @@ def run_quality_gate(
             "detail": f"Clashes: {', '.join(pairs[:4])}",
         })
 
-    # --- P1 Ergonomics Metrics ---
+    # --- P1 Ergonomics Metrics (enforced) ---
     if has_string_track:
         p1_metrics.append({
             "id": "rapid_jump_gt6_pct",
+            "enforced": True,
             "passed": worst_rapid_jump <= th.max_rapid_jump_pct,
             "value": worst_rapid_jump,
             "threshold": f"<= {th.max_rapid_jump_pct}%",
@@ -310,13 +316,14 @@ def run_quality_gate(
         })
         p1_metrics.append({
             "id": "position_box_stay_pct",
+            "enforced": True,
             "passed": worst_box_stay >= th.min_position_box_stay_pct,
             "value": worst_box_stay,
             "threshold": f">= {th.min_position_box_stay_pct}%",
-            "detail": "Worst track consecutive-note 4-fret box retention",
+            "detail": "Worst track consecutive-note 4-fret CAGED box retention",
         })
 
-    # --- P1 Audio-Referenced Metrics (when work_dir contains stems) ---
+    # --- P1 Audio-Referenced Metrics (advisory by default; enforced when th.enforce_audio_heuristics=True) ---
     audition_rep = None
     if wdir and ((wdir / "pan_stems").exists() or (wdir / "stems" / "guitar.wav").exists()):
         audition_rep = run_audition(
@@ -332,6 +339,7 @@ def run_quality_gate(
         if lead_cqt_val is not None:
             p1_metrics.append({
                 "id": "lead_exact_cqt_mean_pct",
+                "enforced": th.enforce_audio_heuristics,
                 "passed": lead_cqt_val >= th.min_lead_cqt_mean_pct,
                 "value": lead_cqt_val,
                 "threshold": f">= {th.min_lead_cqt_mean_pct}%",
@@ -342,6 +350,7 @@ def run_quality_gate(
         if gsm and gsm.get("active_orig_slots", 0) > 0:
             p1_metrics.append({
                 "id": "missing_rate_pct",
+                "enforced": th.enforce_audio_heuristics,
                 "passed": gsm["missing_rate_pct"] <= th.max_missing_rate_pct,
                 "value": gsm["missing_rate_pct"],
                 "threshold": f"<= {th.max_missing_rate_pct}%",
@@ -349,6 +358,7 @@ def run_quality_gate(
             })
             p1_metrics.append({
                 "id": "extra_rate_pct",
+                "enforced": th.enforce_audio_heuristics,
                 "passed": gsm["extra_rate_pct"] <= th.max_extra_rate_pct,
                 "value": gsm["extra_rate_pct"],
                 "threshold": f"<= {th.max_extra_rate_pct}%",
@@ -356,6 +366,7 @@ def run_quality_gate(
             })
             p1_metrics.append({
                 "id": "onset_f1_pct",
+                "enforced": th.enforce_audio_heuristics,
                 "passed": gsm["onset_f1_pct"] >= th.min_onset_f1_pct,
                 "value": gsm["onset_f1_pct"],
                 "threshold": f">= {th.min_onset_f1_pct}%",
@@ -367,6 +378,7 @@ def run_quality_gate(
         if bass_align is not None:
             p1_metrics.append({
                 "id": "bass_root_align_pct",
+                "enforced": th.enforce_audio_heuristics,
                 "passed": bass_align >= th.min_bass_root_align_pct,
                 "value": bass_align,
                 "threshold": f">= {th.min_bass_root_align_pct}%",
@@ -374,7 +386,7 @@ def run_quality_gate(
             })
 
     p0_passed = all((b["passed"] or not b["enforced"]) for b in p0_blockers)
-    p1_passed = all(m["passed"] for m in p1_metrics)
+    p1_passed = all((m["passed"] or not m.get("enforced", True)) for m in p1_metrics)
     overall_pass = p0_passed and p1_passed
 
     report = {

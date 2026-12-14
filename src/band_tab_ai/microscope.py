@@ -12,6 +12,7 @@ V0.8 Agent-Native Microscope, 16th-Note Zoom & J-Rock Smart Audit Engine:
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import xml.etree.ElementTree as ET
@@ -710,6 +711,174 @@ def extract_clean_drums_track(
     return track
 
 
+_LRC_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_OFFSET_RE = re.compile(r"\[offset:\s*([+-]?\d+)\s*\]", re.IGNORECASE)
+
+
+def align_lrc_to_bars(
+    lrc_path: str | Path,
+    grid: BeatGrid,
+    out_txt: str | Path | None = None,
+) -> dict:
+    """
+    Parse a standard .lrc lyrics file and align every timestamped lyric line onto the
+    song's bar/beat grid so the LLM immediately sees vocal vs instrumental sections
+    and syllable density per bar.
+    """
+    src = Path(lrc_path).resolve()
+    raw = src.read_text(encoding="utf-8-sig", errors="replace")
+
+    offset_sec = 0.0
+    m_off = _LRC_OFFSET_RE.search(raw)
+    if m_off:
+        offset_sec = float(m_off.group(1)) / 1000.0
+
+    entries: list[tuple[float, str]] = []
+    for line in raw.splitlines():
+        tags = list(_LRC_TAG_RE.finditer(line))
+        if not tags:
+            continue
+        text = _LRC_TAG_RE.sub("", line).strip()
+        if not text:
+            continue
+        for m in tags:
+            mm = int(m.group(1))
+            ss = int(m.group(2))
+            frac_s = m.group(3) or "0"
+            frac = int(frac_s) / (1000.0 if len(frac_s) == 3 else (100.0 if len(frac_s) == 2 else 10.0))
+            t_sec = max(0.0, mm * 60.0 + ss + frac + offset_sec)
+            entries.append((t_sec, text))
+
+    entries.sort(key=lambda x: x[0])
+    lyrics_by_bar: dict[int, list[str]] = defaultdict(list)
+    aligned_rows: list[dict] = []
+    txt_lines = [f"# LRC Lyrics Aligned to Beat Grid ({grid.bpm} BPM, {grid.total_bars} bars)"]
+
+    for t_sec, text in entries:
+        bar_num = grid.total_bars
+        beat_pos = 0.0
+        for bm in grid.bars:
+            if bm.start_sec <= t_sec < bm.end_sec:
+                bar_num = bm.bar_num
+                beat_dur = max(0.05, (bm.end_sec - bm.start_sec) / max(1, bm.time_sig_num))
+                beat_pos = round((t_sec - bm.start_sec) / beat_dur, 2)
+                break
+            if t_sec < grid.bars[0].start_sec:
+                bar_num = 1
+                beat_pos = 0.0
+                break
+        lyrics_by_bar[bar_num].append(text)
+        aligned_rows.append({"bar": bar_num, "beat": round(beat_pos + 1.0, 2), "sec": round(t_sec, 2), "text": text})
+        txt_lines.append(f"B{bar_num:3d} (beat {beat_pos + 1.0:4.2f} | {t_sec:6.2f}s): {text}")
+
+    out_path_str: str | None = None
+    if out_txt is not None:
+        op = Path(out_txt).resolve()
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text("\n".join(txt_lines), encoding="utf-8")
+        out_path_str = str(op)
+
+    return {
+        "lrc_path": str(src),
+        "lyrics_bars_txt": out_path_str,
+        "line_count": len(aligned_rows),
+        "vocal_bars": sorted(lyrics_by_bar.keys()),
+        "lyrics_by_bar": {int(k): v for k, v in lyrics_by_bar.items()},
+        "rows": aligned_rows,
+    }
+
+
+def render_vocal_cqt_pack(
+    vocals_wav: str | Path,
+    grid: BeatGrid,
+    out_dir: str | Path,
+    bars_per_image: int = 16,
+    fmin_midi: int = 48,
+    fmax_midi: int = 84,
+    lyrics_by_bar: dict[int, list[str]] | None = None,
+) -> dict:
+    """
+    Render clean CQT spectrograms (C3..C6) directly from isolated `stems/vocals.wav` so the LLM
+    can read both solo vocals AND 2-voice chorus harmonies cleanly without monophonic pYIN dropouts.
+    """
+    vpath = Path(vocals_wav).resolve()
+    if not vpath.exists():
+        return {"vocal_png_count": 0, "vocal_pngs": [], "vocal_rms": 0.0}
+
+    y, sr = sf.read(str(vpath), always_2d=True)
+    mono = np.mean(y, axis=1).astype(np.float32)
+    rms = float(np.sqrt(np.mean(mono ** 2))) if len(mono) else 0.0
+    if rms < 0.005:
+        return {"vocal_png_count": 0, "vocal_pngs": [], "vocal_rms": round(rms, 5)}
+
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    n_semi = fmax_midi - fmin_midi + 1
+    hop = 256
+    pngs: list[str] = []
+
+    for b0 in range(1, grid.total_bars + 1, bars_per_image):
+        b1 = min(grid.total_bars, b0 + bars_per_image - 1)
+        t0 = grid.bars[b0 - 1].start_sec
+        t1 = grid.bars[b1 - 1].end_sec
+        s0, s1 = max(0, int(t0 * sr)), min(len(mono), int(t1 * sr))
+        if s1 - s0 < 2048:
+            continue
+        seg = mono[s0:s1]
+        if float(np.sqrt(np.mean(seg ** 2))) < 0.004:
+            continue
+
+        C = np.abs(
+            librosa.cqt(
+                seg,
+                sr=sr,
+                hop_length=hop,
+                fmin=float(librosa.midi_to_hz(fmin_midi)),
+                n_bins=n_semi,
+                bins_per_octave=12,
+            )
+        )
+        times = librosa.frames_to_time(np.arange(C.shape[1]), sr=sr, hop_length=hop) + t0
+        db = librosa.amplitude_to_db(C + 1e-6, ref=max(float(np.max(C)), 0.20))
+
+        fig, ax = plt.subplots(1, 1, figsize=(18, 6.2))
+        ax.imshow(
+            db,
+            origin="lower",
+            aspect="auto",
+            cmap="magma",
+            vmin=-30,
+            vmax=0,
+            extent=[times[0], times[-1], fmin_midi - 0.5, fmax_midi + 0.5],
+        )
+        for b in range(b0, b1 + 1):
+            bm = grid.bars[b - 1]
+            ax.axvline(bm.start_sec, color="lime", linewidth=1.2, alpha=0.85)
+            has_lyr = bool(lyrics_by_bar and b in lyrics_by_bar)
+            lbl = f"B{b}*" if has_lyr else f"B{b}"
+            ax.text(bm.start_sec + 0.03, fmax_midi - 1.4, lbl, color="#7df9ff" if has_lyr else "lime", fontsize=9, fontweight="bold")
+            for k in range(1, 4):
+                bt = bm.start_sec + k * (bm.end_sec - bm.start_sec) / 4.0
+                ax.axvline(bt, color="white", linewidth=0.35, linestyle="--", alpha=0.35)
+
+        ax.set_yticks(range(fmin_midi, fmax_midi + 1, 1))
+        ax.set_yticklabels(
+            [f"{midi_to_name(m)} ({m})" if m % 12 in MAJOR_INTERVALS else "" for m in range(fmin_midi, fmax_midi + 1)],
+            fontsize=7.2,
+        )
+        ax.grid(axis="y", color="cyan", alpha=0.22, linewidth=0.45)
+        ax.set_title(f"Isolated Vocal CQT ({midi_to_name(fmin_midi)}–{midi_to_name(fmax_midi)}): Bars {b0}..{b1}", fontsize=11, fontweight="bold")
+        ax.set_xlabel("Time (sec)")
+
+        png_path = out / f"vocal_cqt_B{b0:03d}_{b1:03d}.png"
+        fig.tight_layout()
+        fig.savefig(png_path, dpi=140)
+        plt.close(fig)
+        pngs.append(str(png_path))
+
+    return {"vocal_png_count": len(pngs), "vocal_pngs": pngs, "vocal_rms": round(rms, 5)}
+
+
 def render_pure_lead_pack(
     work_dir: str | Path,
     bars_per_image: int = 8,
@@ -718,6 +887,7 @@ def render_pure_lead_pack(
     channels: str = "auto",
     out_dir: str | Path | None = None,
     source_audio_wav: str | Path | None = None,
+    lrc_path: str | Path | None = None,
 ) -> dict:
     """
     V0.8 Full-Range (E2-E5) Adaptive Microscope Pack:
@@ -944,6 +1114,21 @@ def render_pure_lead_pack(
     tuning_rec = recommend_tuning_and_capo_from_pitches(detected_guitar_pitches, key_segments)
     stem_presence = scan_stem_presence(stems_dir, grid)
 
+    # Optional LRC lyric-to-bar alignment + Vocal CQT spectrogram pack
+    lrc_info = None
+    lyrics_by_bar: dict[int, list[str]] | None = None
+    if lrc_path and Path(lrc_path).exists():
+        lrc_info = align_lrc_to_bars(lrc_path, grid, out_txt=out / "lyrics_bars.txt")
+        lyrics_by_bar = lrc_info["lyrics_by_bar"]
+
+    vocal_pack = render_vocal_cqt_pack(
+        vocals_wav=stems_dir / "vocals.wav",
+        grid=grid,
+        out_dir=out,
+        bars_per_image=max(12, bars_per_image * 2),
+        lyrics_by_bar=lyrics_by_bar,
+    )
+
     return {
         "pan_info": {k: str(v) if isinstance(v, Path) else v for k, v in pan_info.items()},
         "recommended_lead_channel": rec_lead_channel,
@@ -956,6 +1141,9 @@ def render_pure_lead_pack(
         "stem_presence": stem_presence,
         "bass_roots_txt": str(bass_txt),
         "pure_lead_ridges_txt": str(ridge_txt),
+        "lyrics_bars_txt": lrc_info["lyrics_bars_txt"] if lrc_info else None,
+        "vocal_png_count": vocal_pack["vocal_png_count"],
+        "vocal_pngs": vocal_pack["vocal_pngs"],
         "png_count": len(pngs),
         "pngs": pngs,
     }

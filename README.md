@@ -5,7 +5,7 @@
 [English](README.md) | [简体中文](README_ZH.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Version: v0.8.0](https://img.shields.io/badge/Version-v0.8.0-blueviolet.svg)](pyproject.toml)
+[![Version: v0.9.0](https://img.shields.io/badge/Version-v0.9.0-blueviolet.svg)](pyproject.toml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-green.svg)](pyproject.toml)
 [![Format: Guitar Pro 7/8 (.gp)](https://img.shields.io/badge/Output-Native%20.gp%20(GPIF)-orange.svg)](src/band_tab_ai/gp_writer.py)
 
@@ -19,52 +19,46 @@
 
 Frontier native-audio models (e.g., Astra with max thinking effort) have crossed an astonishing threshold in full-song listening and arrangement transcription. Yet turning AI output into **daily-driver, human-playable Guitar Pro band scores** still demands deterministic engineering tools that one-shot chat cannot replace:
 
-| Real-World Workflow Need | One-Shot Chat / Raw Automated MIDI | **With `band-tab-ai v0.8` Open-Source Harness** |
+| Real-World Workflow Need | One-Shot Chat / Raw Automated MIDI | **With `band-tab-ai v0.9` Open-Source Harness** |
 | --- | --- | --- |
-| **No Flagship Native-Audio Access / Budget** | Vision/code Agents (DeepSeek / Claude / Codex) cannot hear dense full mixes directly | **2-stage separation (6-stem BS-RoFormer + L/C/R azimuth split) + `E2–E5` continuous F0 microscope + `audition --json` residual loop** |
-| **Real Left-Hand Playability & Shift Speed** | No physical fretboard geometry — prone to awkward stretches or physically impossible rapid shifts | **Zero-Drop biomechanical engine (648mm fret spacing + 4-finger & 5–6 string barre + millisecond shift feasibility + same-string H/P & slide lock)** |
-| **Surgical Edits Without Breaking Other Bars** | Asking a chat model to fix Bar 47 often drifts or rewrites unrelated bars | **Structured `band_score.json` + on-demand 16th/triplet `zoom` close-up + sub-second incremental compile** |
-| **Upgrading External Drafts & Uniform Delivery** | Mixed `.mid` / `.musicxml` / garbled `.gp5` outputs with no objective verification | **Universal `import` (MIDI / MusicXML / GP5 / GP) + acoustic `articulate` + J-Rock `audit` + configurable `gate` + native UTF-8 `.gp`** |
+| **Clean Input for Any Multimodal LLM** | Dense full mixes bury Lead Guitar & 2-voice vocal harmonies | **2-stage separation (6-stem BS-RoFormer + L/C/R split) + Guitar (`E2–E5`) & Vocal (`C3–C6`) CQT spectrograms + optional `--lrc` lyric-to-bar alignment** |
+| **Idiomatic CAGED Fretboard & Hand Ergonomics** | No fretboard box memory — prone to awkward low-string mud or mid-phrase fret spikes (`10→17→10`) | **CAGED 5-Box System + Lead strings 1–4 preference + Zero-Drop 648mm geometry (4-finger/barre + ms shift check + 0% rapid >6f jumps)** |
+| **Trust LLM Ears Over Noisy DSP Heuristics** | Auto-articulation & monophonic pitch trackers spam fake bends/slides and drop harmonies | **`articulate` defaults to `--report-only`; `gate` enforces objective P0 + CAGED ergonomics while keeping noisy CQT heuristics advisory (`[INFO]`)** |
+| **Surgical Edits & Native UTF-8 Delivery** | Re-prompting chat drifts unrelated bars; mixed `.mid` / garbled `.gp5` | **Structured `band_score.json` + on-demand 16th/triplet `zoom` + universal `import` + concert-pitch Harmonica/Sax vocals + native UTF-8 `.gp`** |
 
 **The stronger the underlying model becomes, the higher the ceiling with `band-tab-ai`** — just as stronger coding models still rely on compilers, debuggers, linters, and test suites.
 
 ---
 
-## 🏗️ v0.8 Agent-Native 6-Tool Closed-Loop Architecture
+## 🏗️ v0.9 Streamlined 4-Step Agent-Native + CAGED Architecture
 
 ```mermaid
 flowchart LR
-    A[Input Audio<br/>.flac / .wav / .mp3] --> B[1. inspect<br/>6-Stem BS-RoFormer + Dynamic Pan + HMM key_map<br/>Click-Check + Bleed/Diff Scan + Clean Drums]
-    B --> C[2. AI Agent Transcription<br/>On-demand 16th/triplet zoom for solos & chromatic runs]
-    C --> D[3. articulate<br/>Acoustic Bend Merger / Pre-bend / Slide / H-P / PM / Dead Note]
-    D --> E[4. fingering<br/>Zero-Drop 648mm Geometry + 4-Finger Barre + ms Shift Check]
-    E --> F[5. audition + audit<br/>Missing/Extra/Onset F1 + J-Rock Harmony Whitelist]
-    F --> G{6. gate Quality Gate}
-    G -- FAIL fix_list loop --> C
-    G -- PASS --> H[compile Native UTF-8 .gp<br/>GP7/8 & TuxGuitar Ready]
+    A[Input Audio + Optional .lrc] --> B[1. inspect<br/>6-Stem BS-RoFormer + L/C/R Split + HMM key_map<br/>Guitar E2-E5 & Vocal C3-C6 CQT + LRC Bars + Clean Drums]
+    B --> C[2. Trust LLM Ears & Vision<br/>Direct stem listening + CQT reading<br/>On-demand 16th/triplet zoom]
+    C --> D[3. fingering — CAGED 5-Box Engine<br/>Key-aware C/A/G/E/D boxes + Lead 1-4 strings<br/>Zero-Drop 648mm + 4-Finger Barre + ms Shift]
+    D --> E{4. gate Quality Gate<br/>P0 Physical/Harmony + CAGED Ergonomics}
+    E -- FAIL fix_list --> C
+    E -- PASS --> F[compile Native UTF-8 .gp<br/>GP7/8 & TuxGuitar Ready]
 ```
 
 ---
 
-## ✨ What's New & Core Capabilities (v0.8)
+## ✨ What's New & Core Capabilities (v0.9)
 
-1. **Acoustic Radar & 16th-Note Microscope (`inspect` + `zoom`)**:
-   - **2-Stage Separation + Dynamic Lead Channel Binding**: `BS-RoFormer-SW` 6-stem separation + stereo azimuth split (`Hard-Left / Center / Hard-Right`) automatically binds `recommended_lead_channel` across all downstream tools (no hardcoded center assumption!).
-   - **HMM Dynamic `key_map.json` + Tuning/Capo Hints**: Tracks real J-Rock modulations (`+1st` / `+2st` final chorus lifts, relative/parallel shifts) without flipping on 1-bar borrowed chords.
-   - **Anti-Failure Sensors**: Exports `click_check` metronome audio for beat-grid verification, flags `[!VB]` vocal-bleed bars, runs a **section self-similarity diff scanner** to stop blind Chorus copy-pasting, and extracts clean 16th-note `drums_clean.json`.
-   - **Continuous F0 Overlay + On-Demand `zoom`**: Overlays continuous sub-semitone F0 curves & pick-attack flux on full-range `E2–E5` CQT PNGs; run `band-tab-ai zoom --bars 59-62 --subdiv 16` (or `12` for triplets) for 2–4 bar close-up PNGs & tables.
-2. **End-to-End Guitar Techniques (`articulate` + `gp_writer`)**:
-   - Inspects isolated stems at transcribed windows to detect/merge **Bends, Pre-bends, Bend-Releases, Slides, Hammer-Ons / Pull-Offs, Vibrato, Palm Mutes, and Dead Notes (X)**.
-   - 24 ticks/quarter native UTF-8 `.gp` (GPIF) compiler emits **`HopoOrigin / HopoDestination`, Pre-bends, Natural/Pinch/Artificial Harmonics, Triplets (`<PrimaryTuplet>`), 32nd notes, Cross-bar Ties, dynamic per-bar `<Key>` signatures**, and **faithful rests** by default.
-3. **Zero-Drop Biomechanical Fretboard Engine (`fingering`)**:
-   - **Zero silent note drops**: separates pitch accuracy from fingering ergonomics; reports unplayable beats with concrete tuning/Capo/split suggestions instead of silently deleting notes.
-   - **Physical left-hand simulation**: models real **648mm guitar scale fret spacing (mm)**, **4-finger + 5–6 string barre & mini-barre assignment**, **J-Rock high-fret + open-string pedals**, **millisecond hand-shift feasibility**, and **same-string locking** for H/P and shift/legato slides.
-4. **J-Rock Smart Harmony Audit (`audit`)**:
-   - Evaluates Lead notes against each bar's **local key**, whitelisting legitimate **chromatic passing/neighbor tones, secondary dominants (`V/x`), modal-interchange borrowed chords (`iv`, `bVI`, `bVII`, `bIII`), and chromatic line clichés** while catching `+12 / +19st` distortion harmonic ghosts and truly simultaneous minor-2nd Lead/Rhythm clashes.
-5. **Zero-Dependency Expressive Self-Audition (`audition`)**:
-   - Pure-NumPy plucked-string synthesizer renders bends/releases/pre-bends, slide-ins, legato H/P soft attacks, palm mutes, dead notes, harmonics, and overdrive — outputting Top-K residual bars, per-beat `missing_in_score` / `extra_or_wrong_in_score` JSON, anti-Goodhart **Missing% / Extra% / Onset F1%** metrics, and Stereo A/B + Sequential MP3 clips.
-6. **Configurable Hard Acceptance Gate (`gate`)**:
-   - Enforces **P0 blockers** (GPIF XML integrity, zero unplayable voicings, feasible millisecond shifts, valid technique physics, zero unexplained ghosts, zero simultaneous clashes) plus tunable **P1 metrics** (`GateThresholds`, overridable via `--config` / `--warn-only`), producing a deterministic `PASS / FAIL` exit code and bar-by-bar `fix_list`.
+1. **Streamlined Separation, Guitar & Vocal CQT Microscope + `--lrc` (`inspect` + `zoom`)**:
+   - **2-Stage Separation + Dynamic Lead Channel Binding**: `BS-RoFormer-SW` 6-stem separation + stereo azimuth split (`Hard-Left / Center / Hard-Right`) automatically binds `recommended_lead_channel`.
+   - **First-Class Vocal CQT + Optional `--lrc` Alignment**: Automatically renders `vocal_cqt_B*.png` (`C3–C6`) directly from `stems/vocals.wav` (preserving 2-voice chorus harmonies that monophonic pitch trackers drop) and aligns `.lrc` lyric lines onto bar numbers (`lyrics_bars.txt`).
+   - **HMM Dynamic `key_map.json` + Anti-Failure Sensors**: Tracks real J-Rock modulations, exports `click_check` metronome audio, flags `[!VB]` vocal-bleed bars, scans repeated-section diffs, extracts `drums_clean.json`, and supports on-demand 16th/triplet `zoom`.
+2. **CAGED 5-Box + Zero-Drop Biomechanical Fretboard Engine (`fingering`)**:
+   - **Key-Aware CAGED 5-Box DP**: Models left-hand state as `(voicing, caged_box)` across canonical 4-fret `C / A / G / E / D` boxes per bar's local key — keeping entire phrases locked comfortably inside 1–2 boxes with **0% gratuitous mid-phrase fret spikes** (`10→17→10` eliminated!).
+   - **Lead Guitar Strings 1–4 Preference & Bass Low-Neck Focus**: Keeps Lead melodies bright and clear on strings 1–4 (avoiding muddy 5th/6th strings) and Bass grounded in warm frets `0–7`.
+   - **Zero Silent Drops + 648mm Physics**: Models real millimeter fret spacing, 4-finger + 5–6 string barre & mini-barre, high-fret + open-string pedals, millisecond shift feasibility, and same-string H/P & slide locking.
+3. **Trust the LLM — Zero Noisy Auto-Rewriters (`articulate` read-only by default)**:
+   - `band-tab-ai articulate` now defaults to `--report-only` (read-only F0 contour hints saved to `articulation_report.json`) so heuristic DSP never spams false bends/slides onto clean, reverb, or shoegaze tracks unless `--apply` is explicitly passed.
+4. **Low-False-Positive Quality Gate & Native UTF-8 `.gp` (`gate` + `audition` + `compile`)**:
+   - `gate` strictly enforces **6 objective P0 blockers** (UTF-8 GPIF XML, zero unplayable voicings, feasible ms shifts, valid technique physics, J-Rock smart harmony whitelist, zero simultaneous minor-2nd clashes) plus **CAGED ergonomics** (`rapid_jump_gt6 <= 2%`, `box_stay >= 85%`), while displaying noisy raw-CQT slot metrics as non-blocking `[INFO]` diagnostics (opt-in `--strict-audio`).
+   - Concert-pitch **Harmonica (GM 22)** / **Alto Sax (GM 65)** vocal track export, triplets, 32nds, cross-bar ties, H/P, pre-bends, harmonics, faithful rests, and per-bar key changes in native `.gp`.
 
 ---
 
@@ -98,30 +92,27 @@ band-tab-ai setup
 
 ---
 
-## 🎛️ Core Agent-Native Commands (v0.8)
+## 🎛️ Core Agent-Native Commands (v0.9)
 
 ```bash
-# 1. Inspect: 2-stage separation + dynamic Lead channel + HMM key_map + click-check + vocal-bleed & section-diff scan + clean Drums
-band-tab-ai inspect "song.flac" --work-dir "./work/song"
+# 1. Inspect: 2-stage separation + Guitar (E2-E5) & Vocal (C3-C6) CQT + optional LRC bar alignment + HMM key_map + clean Drums
+band-tab-ai inspect "song.flac" --work-dir "./work/song" --lrc "song.lrc"
 
-# 2. Zoom (on demand): 16th-note / triplet close-up PNG + 5-cent F0 contour & table for fast solos/bends/chromatic runs
+# 2. (LLM listens directly to isolated stems + reads CQT PNGs; optional 16th/triplet zoom for fast solos)
 band-tab-ai zoom "./work/song" --bars 59-62 --subdiv 16
 
-# 3. Articulate: detect/merge Bends/Pre-bends/Releases, Slides, Hammer-On/Pull-Off, Vibrato, Palm Mute & Dead Notes (X)
-band-tab-ai articulate "./work/song/band_score.json" --work-dir "./work/song"
-
-# 4. Fingering: Zero-Drop biomechanical solver (648mm fret geometry + 4-finger/barre + ms hand-shift speed + same-string H/P & slide lock)
+# 3. Fingering: CAGED 5-Box System + Lead 1-4 strings + Zero-Drop 648mm biomechanical TAB solver
 band-tab-ai fingering "./work/song/band_score.json"
 
-# 5. Self-Audition + J-Rock Smart Audit (local key_map, passing/borrowed/V/x whitelist, +12/+19st ghost check) + Configurable Gate
-band-tab-ai audition "./work/song/band_score.json" --work-dir "./work/song" --json
-band-tab-ai audit "./work/song/band_score.json" --work-dir "./work/song"
+# 4. Low-False-Positive Quality Gate + Self-Audition + Native UTF-8 .gp Compile
 band-tab-ai gate "./work/song/band_score.json" --work-dir "./work/song"
-
-# 6. Compile native UTF-8 .gp (<1s — triplets, 32nds, cross-bar ties, H/P, pre-bends, harmonics, faithful rests & per-bar keys)
+band-tab-ai audition "./work/song/band_score.json" --work-dir "./work/song" --json
 band-tab-ai compile "./work/song/band_score.json" --out "./output/song.gp"
 
-# ★ Upgrade Any External Draft (Astra / DAW / MIDI / MusicXML / GP5 / GP) with Zero-Drop biomechanical fingering & native UTF-8 .gp
+# Optional read-only articulation inspector (never mutates score unless --apply is passed):
+band-tab-ai articulate "./work/song/band_score.json" --work-dir "./work/song"
+
+# ★ Upgrade Any External Draft (Astra / DAW / MIDI / MusicXML / GP5 / GP) with CAGED biomechanical fingering & native UTF-8 .gp
 band-tab-ai import "external_draft.mid" --out "./work/song/band_score.json" --solve-fingering --compile-gp "./output/song_playable.gp"
 ```
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import product
 
+from .harmony import key_for_bar, normalize_root_pc
 from .schema import (
+    KeySegment,
     NAMED_GUITAR_TUNINGS,
     NoteEvent,
     STANDARD_BASS_TUNING,
@@ -279,8 +281,10 @@ def _section_style_and_technique_cost(
     cost = 0.0
 
     if role == "bass":
-        if center > 12:
-            cost += (center - 12) * 1.6
+        # Electric bass strongly prefers warm low-neck positions (frets 0..7) unless pitch requires higher frets
+        cost += center * 0.30
+        if center > 9:
+            cost += (center - 9) * 1.4
         return cost
 
     has_bend = any(e.bend for e in events)
@@ -315,8 +319,12 @@ def _section_style_and_technique_cost(
                 cost -= 1.6
             elif s == 4:
                 cost -= 0.5
-        if 5 <= center <= 17:
+        if 5 <= center <= 14:
             cost -= 1.4
+        elif 15 <= center <= 17:
+            cost -= 0.4
+        elif center >= 18:
+            cost += (center - 17) * 0.7
         if open_count > 0 and len(voicing) == 1 and style not in ("clean_chord", "arpeggio"):
             cost += 3.5
 
@@ -332,11 +340,13 @@ def _section_style_and_technique_cost(
         if open_count > 0:
             cost += 3.5
     elif style in ("solo", "melody"):
-        # Lead electric guitar prefers fretted notes in mid/upper neck boxes (frets 5..17), avoids sudden open strings
+        # Lead electric guitar prefers fretted notes in mid/upper neck boxes (frets 5..14), avoids sudden open strings
         if open_count > 0:
             cost += 3.8
-        if 5 <= center <= 17:
+        if 5 <= center <= 14:
             cost -= 1.5
+        elif 15 <= center <= 17:
+            cost -= 0.5
         if min(strings) <= 3:
             cost -= 1.0
     elif style in ("chord_strum", "clean_chord", "arpeggio"):
@@ -552,11 +562,112 @@ def suggest_best_capo(notes: list[NoteEvent], tuning: list[int] = STANDARD_GUITA
 
 
 # ============================================================================
-# V0.8 ZERO-DROP BIOMECHANICAL HAND-STATE FRETBOARD ENGINE
+# V0.9 CAGED 5-BOX SYSTEM + ZERO-DROP BIOMECHANICAL HAND-STATE FRETBOARD ENGINE
 # ============================================================================
 
 GUITAR_SCALE_MM = 648.0  # 25.5" standard electric guitar scale length
 BASS_SCALE_MM = 864.0    # 34" standard electric bass scale length
+
+
+def get_caged_boxes(
+    key_root: str = "C",
+    mode: str = "major",
+    tuning: list[int] | None = None,
+    capo: int = 0,
+    max_fret: int = 22,
+) -> list[dict]:
+    """
+    Compute the 5 canonical CAGED 4-fret left-hand position boxes tiling frets 0..max_fret
+    for any key (major or minor via relative major), tuning, and capo.
+
+    Example (C Major / A Minor, Standard Tuning):
+      C-shape [0-3], A-shape [2-5], G-shape [5-8], E-shape [7-10], D-shape [9-12],
+      C-shape [12-15], A-shape [14-17], G-shape [17-20], E-shape [19-22], D-shape [21-22].
+    """
+    root_pc = normalize_root_pc(key_root)
+    rel_major_pc = (root_pc + 3) % 12 if mode.lower().startswith("min") else root_pc
+    low_open = (tuning[-1] if tuning else STANDARD_GUITAR_TUNING[-1]) + capo
+    e_root = (rel_major_pc - low_open) % 12
+
+    # Offsets from 6th-string E-shape root to the lowest fret of each 4-fret CAGED box
+    shape_offsets = [
+        ("E", e_root - 1),
+        ("D", e_root + 1),
+        ("C", e_root + 4),
+        ("A", e_root + 6),
+        ("G", e_root + 9),
+    ]
+
+    boxes: list[dict] = []
+    seen_ranges: set[tuple[int, int]] = set()
+    for shape, base_lo in shape_offsets:
+        lo_mod = base_lo % 12
+        for oct_k in (0, 1, 2):
+            lo = lo_mod + 12 * oct_k
+            if lo > max_fret - 1:
+                continue
+            hi = min(max_fret, lo + 3)
+            if (lo, hi) in seen_ranges:
+                continue
+            seen_ranges.add((lo, hi))
+            boxes.append({
+                "shape": shape,
+                "lo": lo,
+                "hi": hi,
+                "label": f"{shape}-shape [{lo}-{hi}]",
+            })
+
+    # Ensure open-position box [0-3] is always available when no shape starts at fret 0..1
+    if not any(b["lo"] <= 1 for b in boxes):
+        boxes.append({"shape": "Open", "lo": 0, "hi": min(3, max_fret), "label": "Open [0-3]"})
+
+    boxes.sort(key=lambda b: (b["lo"], b["hi"]))
+    return boxes
+
+
+def _get_bass_position_boxes(max_fret: int = 20) -> list[dict]:
+    """Standard 4-fret bass left-hand position boxes covering 0..max_fret."""
+    starts = [0, 2, 5, 7, 9, 12, 14, 17]
+    boxes = []
+    for lo in starts:
+        if lo <= max_fret - 1:
+            hi = min(max_fret, lo + 3)
+            boxes.append({"shape": "Pos", "lo": lo, "hi": hi, "label": f"Pos [{lo}-{hi}]"})
+    return boxes
+
+
+def _match_voicing_to_boxes(
+    voicing: tuple[tuple[int, int], ...],
+    boxes: list[dict],
+) -> list[tuple[dict, float]]:
+    """
+    Pair a candidate voicing with compatible CAGED boxes and their fit cost:
+    - Strict fit (all fretted notes inside [lo, hi]): 0.0
+    - 1-fret stretch fit (within [lo-1, hi+1]): 1.6
+    - Open-only voicing: 0.0 for low boxes (lo <= 2), else 1.2
+    - Fallback (e.g. wide 5-fret stretch): nearest box with cost 2.8 (guarantees Zero-Drop).
+    """
+    fretted = [f for _, f in voicing if f > 0]
+    if not fretted:
+        low_boxes = [(b, 0.0) for b in boxes if b["lo"] <= 2]
+        return low_boxes if low_boxes else [(boxes[0], 0.0)]
+
+    f_min, f_max = min(fretted), max(fretted)
+    matched: list[tuple[dict, float]] = []
+    for b in boxes:
+        if b["lo"] <= f_min and f_max <= b["hi"]:
+            matched.append((b, 0.0))
+        elif (b["lo"] - 1) <= f_min and f_max <= (b["hi"] + 1):
+            matched.append((b, 1.6))
+
+    if matched:
+        # Prefer strict fits if at least 2 exist; otherwise keep strict + soft stretch fits
+        strict = [m for m in matched if m[1] == 0.0]
+        return strict if len(strict) >= 2 else matched
+
+    mid_f = 0.5 * (f_min + f_max)
+    nearest = min(boxes, key=lambda b: abs(0.5 * (b["lo"] + b["hi"]) - mid_f))
+    return [(nearest, 2.8)]
 
 
 def fret_center_mm(fret: int, scale_mm: float = GUITAR_SCALE_MM) -> float:
@@ -862,16 +973,21 @@ def solve_track_fingering(
     bpm: float = 120.0,
     max_span: int = 4,
     high_fret_max_span: int = 5,
+    key_map: list[KeySegment] | None = None,
+    fallback_key_root: str = "C",
+    fallback_mode: str = "major",
 ) -> tuple[TrackScore, dict]:
     """
-    V0.8 Zero-Drop Biomechanical Fingering Solver (`band-tab-ai fingering`):
+    V0.9 CAGED 5-Box + Zero-Drop Biomechanical Fingering Solver (`band-tab-ai fingering`):
     - Preserves 100% of transcribed notes when `preserve_all_notes=True` (zero silent drops!).
+    - Models left-hand state as `(voicing, caged_box)` so melodic lines lock cleanly inside
+      canonical 4-fret CAGED position boxes (no gratuitous mid-phrase fret spikes like 10->17->10).
     - Models physical 648mm fret spacing (mm), 4-finger + barre assignment, and real millisecond
       hand-shift feasibility ("来不来得及换把").
     - Couples techniques tightly: locks `hammer_pull` & `shift/legato slide` onto the SAME string,
       and forbids open strings on bends & vibrato.
-    - Returns `(solved_track, fingering_report)` with exact unplayable/too-fast beat diagnostics
-      and actionable tuning/capo suggestions!
+    - Returns `(solved_track, fingering_report)` with CAGED box usage summary, unplayable/too-fast
+      beat diagnostics, and actionable tuning/capo suggestions.
     """
     if track.is_percussion or track.role in ("keyboard", "vocal") or not track.notes:
         return track, {
@@ -882,6 +998,8 @@ def solve_track_fingering(
             "unplayable_voicings": [],
             "impossible_transitions": [],
             "tuning_suggestions": [],
+            "caged_boxes_used": {},
+            "in_box_transition_pct": 100.0,
         }
 
     if not preserve_all_notes:
@@ -890,6 +1008,8 @@ def solve_track_fingering(
         bio["zero_drop"] = len(solved.notes) == len(track.notes)
         bio["notes_in"] = len(track.notes)
         bio["notes_out"] = len(solved.notes)
+        bio["caged_boxes_used"] = {}
+        bio["in_box_transition_pct"] = bio["position_box_stay_pct"]
         return solved, bio
 
     sections = sections or []
@@ -903,11 +1023,15 @@ def solve_track_fingering(
 
     time_keys = sorted(grouped.keys())
     events_per_step: list[list[NoteEvent]] = []
-    states_per_step: list[list[tuple[tuple[int, int], ...]]] = []
-    hands_per_step: list[list[dict]] = []
+    # Expanded DP states per step: (voicing, hand_eval, caged_box, box_fit_cost)
+    expanded_per_step: list[list[tuple[tuple[tuple[int, int], ...], dict, dict, float]]] = []
     unplayable_steps: list[dict] = []
 
+    box_cache: dict[tuple[str, str], list[dict]] = {}
+    bass_boxes = _get_bass_position_boxes(max_fret=max_fret)
+
     for tk in time_keys:
+        bar = tk[0]
         evs = sorted(grouped[tk], key=lambda x: x.pitch)
         cands, hands, ok = _find_zero_drop_voicings(
             evs,
@@ -918,9 +1042,27 @@ def solve_track_fingering(
             max_span=max_span,
             high_fret_max_span=high_fret_max_span,
         )
+        if track.role == "bass":
+            step_boxes = bass_boxes
+        else:
+            k_root, k_mode = key_for_bar(bar, key_map, fallback_key_root, fallback_mode)
+            if (k_root, k_mode) not in box_cache:
+                box_cache[(k_root, k_mode)] = get_caged_boxes(
+                    key_root=k_root,
+                    mode=k_mode,
+                    tuning=tuning,
+                    capo=capo,
+                    max_fret=max_fret,
+                )
+            step_boxes = box_cache[(k_root, k_mode)]
+
+        expanded: list[tuple[tuple[tuple[int, int], ...], dict, dict, float]] = []
+        for voicing, he in zip(cands, hands):
+            for box, fit_cost in _match_voicing_to_boxes(voicing, step_boxes):
+                expanded.append((voicing, he, box, fit_cost))
+
         events_per_step.append(evs)
-        states_per_step.append(cands)
-        hands_per_step.append(hands)
+        expanded_per_step.append(expanded)
         if not ok:
             unplayable_steps.append({
                 "bar": tk[0],
@@ -942,8 +1084,7 @@ def solve_track_fingering(
             if sec
             else ("melody" if track.role == "lead_guitar" else "chord_strum")
         )
-        cands = states_per_step[t]
-        hands = hands_per_step[t]
+        cur_states = expanded_per_step[t]
         evs = events_per_step[t]
 
         cur_costs: list[float] = []
@@ -953,7 +1094,6 @@ def solve_track_fingering(
             prev_evs = events_per_step[t - 1]
             dt_sec = max(0.04, evs[0].start_sec - prev_evs[0].start_sec)
             if dt_sec <= 0.041:
-                # Fallback to BPM-derived beat delta if timestamps are unset/coarse
                 gap_b = max(0.125, (time_keys[t][0] - time_keys[t - 1][0]) * 4.0 + (time_keys[t][1] - time_keys[t - 1][1]))
                 dt_sec = gap_b * (60.0 / max(40.0, bpm))
             prev_is_hopo = any(e.hammer_pull for e in prev_evs)
@@ -963,8 +1103,12 @@ def solve_track_fingering(
             prev_is_hopo = False
             prev_is_slide = False
 
-        for idx_c, (voicing, he) in enumerate(zip(cands, hands)):
-            emit_cost = he["span_mm"] * 0.05 + _section_style_and_technique_cost(voicing, evs, style, track.role)
+        for voicing, he, cur_box, fit_cost in cur_states:
+            emit_cost = (
+                he["span_mm"] * 0.05
+                + fit_cost
+                + _section_style_and_technique_cost(voicing, evs, style, track.role)
+            )
             if not he["playable"]:
                 emit_cost += 40.0
 
@@ -974,12 +1118,12 @@ def solve_track_fingering(
             else:
                 best_val = float("inf")
                 best_p = 0
-                prev_cands = states_per_step[t - 1]
-                prev_hands = hands_per_step[t - 1]
+                prev_states = expanded_per_step[t - 1]
                 prev_dp = dp[t - 1]
                 cur_strings = {s for s, _ in voicing}
+                a_cur = int(he.get("anchor_fret", 0))
 
-                for idx_p, (prev_v, prev_h) in enumerate(zip(prev_cands, prev_hands)):
+                for idx_p, (prev_v, prev_h, prev_box, _) in enumerate(prev_states):
                     same_str_single = (len(voicing) == 1 and len(prev_v) == 1 and voicing[0][0] == prev_v[0][0])
                     tr = evaluate_hand_transition(
                         prev_h,
@@ -988,10 +1132,28 @@ def solve_track_fingering(
                         role=track.role,
                         is_same_string_slide=bool(prev_is_slide and same_str_single),
                     )
-                    # Smooth biomechanical cost + steep penalty if transition exceeds physical time budget!
-                    trans_cost = tr["travel_mm"] * 0.04 + (0.0 if tr["feasible"] else (tr["load_ratio"] - 1.0) * 32.0)
+                    trans_cost = 0.0 if tr["feasible"] else (tr["load_ratio"] - 1.0) * 36.0
 
-                    # Technique same-string hard coupling for Hammer-On / Pull-Off & Shift/Legato Slides
+                    a_prev = int(prev_h.get("anchor_fret", 0))
+                    fret_jump = abs(a_cur - a_prev) if (a_prev > 0 and a_cur > 0) else 0
+                    box_shift = abs(cur_box["lo"] - prev_box["lo"])
+                    same_box = box_shift <= 1 and abs(cur_box["hi"] - prev_box["hi"]) <= 1
+
+                    # 1. CAGED Position-Box Inertia: staying inside the same 4-fret box is virtually free!
+                    if same_box:
+                        trans_cost += fret_jump * 0.08
+                    else:
+                        speed_mult = 1.8 if dt_sec <= 0.30 else (1.3 if dt_sec <= 0.55 else 0.65)
+                        trans_cost += speed_mult * (1.8 + box_shift * 0.65) + tr["travel_mm"] * 0.025
+
+                    # 2. Explicit Large-Fret-Leap Guard (prevents ugly mid-phrase spikes like 10->17->10!)
+                    if not (prev_is_slide and same_str_single) and a_prev > 0 and a_cur > 0:
+                        if fret_jump >= 5 and dt_sec <= 0.55:
+                            trans_cost += (fret_jump - 4) * 3.8
+                        if fret_jump >= 7 and dt_sec <= 0.85:
+                            trans_cost += (fret_jump - 6) * 4.0
+
+                    # 3. Technique same-string hard coupling for Hammer-On / Pull-Off & Shift/Legato Slides
                     if prev_is_hopo and len(voicing) == 1 and len(prev_v) == 1:
                         fret_diff = abs(voicing[0][1] - prev_v[0][1])
                         if same_str_single and 1 <= fret_diff <= 5:
@@ -1004,16 +1166,19 @@ def solve_track_fingering(
                         else:
                             trans_cost += 24.0
 
-                    # String-crossing inertia during fast 8th/16th melodic passages
+                    # 4. Realistic String-Crossing Cost:
+                    # Inside the SAME CAGED box, skipping 1 string (e.g. s3f5 <-> s1f8) is super natural!
                     prev_strings = {s for s, _ in prev_v}
-                    if dt_sec <= 0.25 and len(voicing) == 1 and len(prev_v) == 1:
+                    if len(voicing) == 1 and len(prev_v) == 1:
                         str_jump = abs(voicing[0][0] - prev_v[0][0])
                         if str_jump == 0:
-                            trans_cost -= 0.6
-                        elif str_jump >= 2:
-                            trans_cost += str_jump * 1.4
+                            trans_cost -= 0.35 if dt_sec <= 0.30 else 0.15
+                        elif str_jump == 2:
+                            trans_cost += 0.35 if same_box else 0.75
+                        elif str_jump >= 3:
+                            trans_cost += (0.85 if same_box else 1.25) * (str_jump - 1)
                     elif dt_sec <= 0.35 and (cur_strings & prev_strings):
-                        trans_cost -= 0.4
+                        trans_cost -= 0.3
 
                     total = prev_dp[idx_p] + trans_cost + emit_cost
                     if total < best_val:
@@ -1026,7 +1191,7 @@ def solve_track_fingering(
         dp.append(cur_costs)
         backptr.append(cur_ptrs)
 
-    # Backtrack optimal Zero-Drop trajectory
+    # Backtrack optimal CAGED + Zero-Drop trajectory
     chosen_idx = [0] * n_steps
     if n_steps > 0:
         chosen_idx[-1] = int(min(range(len(dp[-1])), key=lambda i: dp[-1][i]))
@@ -1035,9 +1200,13 @@ def solve_track_fingering(
 
     new_notes: list[NoteEvent] = []
     step_note_slices: list[list[NoteEvent]] = []
+    box_counter: Counter[str] = Counter()
+    chosen_boxes: list[dict] = []
     for t in range(n_steps):
         evs = events_per_step[t]
-        voicing = states_per_step[t][chosen_idx[t]]
+        voicing, _, chosen_box, _ = expanded_per_step[t][chosen_idx[t]]
+        chosen_boxes.append(chosen_box)
+        box_counter[chosen_box["label"]] += 1
         cur_slice: list[NoteEvent] = []
         for ev, (s, f) in zip(evs, voicing):
             ne = ev.model_copy()
@@ -1078,6 +1247,13 @@ def solve_track_fingering(
                     ne.slide_type = None
         new_notes.extend(cur_slice)
 
+    in_box_trans = sum(
+        1
+        for a, b in zip(chosen_boxes, chosen_boxes[1:])
+        if abs(a["lo"] - b["lo"]) <= 1 and abs(a["hi"] - b["hi"]) <= 1
+    )
+    in_box_pct = round(100.0 * in_box_trans / max(1, len(chosen_boxes) - 1), 1) if len(chosen_boxes) > 1 else 100.0
+
     out_track = track.model_copy()
     out_track.notes = new_notes
 
@@ -1085,6 +1261,8 @@ def solve_track_fingering(
     report["zero_drop"] = len(new_notes) == len(track.notes)
     report["notes_in"] = len(track.notes)
     report["notes_out"] = len(new_notes)
+    report["caged_boxes_used"] = dict(box_counter.most_common(6))
+    report["in_box_transition_pct"] = in_box_pct
     if unplayable_steps and track.role in ("lead_guitar", "rhythm_guitar"):
         rec_name, _ = detect_best_guitar_tuning(new_notes)
         rec_capo = suggest_best_capo(new_notes, tuning)
@@ -1133,6 +1311,7 @@ def audit_track_biomechanics(
     max_sp_f = 0
     max_sp_mm = 0.0
     rapid_jumps = 0
+    rapid_jump_events: list[dict] = []
     rapid_total = 0
     box_stays = 0
     box_total = 0
@@ -1220,6 +1399,13 @@ def audit_track_biomechanics(
                 rapid_total += 1
                 if abs(a_c - a_p) > 6:
                     rapid_jumps += 1
+                    rapid_jump_events.append({
+                        "bar": tk[0],
+                        "beat": round(tk[1] + 1.0, 2),
+                        "from_fret": a_p,
+                        "to_fret": a_c,
+                        "jump_frets": abs(a_c - a_p),
+                    })
             if gap_beats <= 0.75 and a_p > 0 and a_c > 0:
                 box_total += 1
                 if abs(a_c - a_p) <= 4:
@@ -1240,6 +1426,8 @@ def audit_track_biomechanics(
         "technique_violations": tech_violations,
         "max_span_frets": max_sp_f,
         "max_span_mm": round(max_sp_mm, 1),
+        "rapid_jump_gt6_count": rapid_jumps,
+        "rapid_jumps": rapid_jump_events,
         "rapid_jump_gt6_pct": round(100.0 * rapid_jumps / max(1, rapid_total), 2) if rapid_total else 0.0,
         "position_box_stay_pct": round(100.0 * box_stays / max(1, box_total), 1) if box_total else 100.0,
     }

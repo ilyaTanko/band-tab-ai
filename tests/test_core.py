@@ -671,3 +671,89 @@ def test_lead_avoids_low_strings_and_vocal_sax_harmonica_export(tmp_path: Path) 
         assert expected_path in xml_text
         assert "<Chromatic>0</Chromatic>" in xml_text
 
+
+def test_caged_5box_prevents_midphrase_fret_spike() -> None:
+    """Verify CAGED 5-box DP locks an octave/arpeggio lead phrase into one compact box with 0 rapid jumps >6f."""
+    from band_tab_ai.fretboard import get_caged_boxes, solve_track_fingering
+    from band_tab_ai.schema import KeySegment
+
+    boxes = get_caged_boxes("C", "major", tuning=STANDARD_GUITAR_TUNING, capo=0)
+    labels = [b["label"] for b in boxes]
+    assert "G-shape [5-8]" in labels and "E-shape [7-10]" in labels
+
+    # Two-bar C-major lead phrase with octave leaps C5<->C4 followed by scalar climb G4-A4-B4-C5
+    # Previously triggered an unidiomatic s4f10 -> s3f17 -> s4f10 lunge!
+    events = [
+        # Bar 1: C5, G4, C5, C4, C5, C4
+        (1, 0.0, 0.5, 72),
+        (1, 0.5, 0.5, 67),
+        (1, 1.0, 1.0, 72),
+        (1, 2.0, 0.5, 60),
+        (1, 2.5, 0.5, 72),
+        (1, 3.0, 1.0, 60),
+        # Bar 2: G4, A4, B4, C5
+        (2, 0.0, 1.0, 67),
+        (2, 1.0, 1.0, 69),
+        (2, 2.0, 1.0, 71),
+        (2, 3.0, 1.0, 72),
+    ]
+    bpm = 135.0
+    beat_sec = 60.0 / bpm
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(
+                start_sec=((b - 1) * 4.0 + bp) * beat_sec,
+                end_sec=((b - 1) * 4.0 + bp + dur) * beat_sec,
+                pitch=p,
+                bar=b,
+                beat_pos=bp,
+                duration_beats=dur,
+            )
+            for b, bp, dur, p in events
+        ],
+    )
+    solved, rep = solve_track_fingering(
+        lead,
+        preserve_all_notes=True,
+        bpm=bpm,
+        key_map=[KeySegment(start_bar=1, end_bar=2, key_root="C", mode="major")],
+    )
+    assert rep["zero_drop"] is True
+    assert rep["unplayable_voicing_count"] == 0
+    assert rep["rapid_jump_gt6_count"] == 0
+    assert rep["position_box_stay_pct"] == 100.0
+    assert rep["in_box_transition_pct"] == 100.0
+    frets = [n.fret or 0 for n in solved.notes]
+    strings = [n.string or 6 for n in solved.notes]
+    assert max(frets) <= 10 and min(frets) >= 5, f"Expected compact CAGED box 5..10, got frets={frets}"
+    assert max(strings) <= 4, f"Lead should stay on strings 1-4, got strings={strings}"
+
+
+def test_lrc_alignment_and_vocal_cqt_pack(tmp_path: Path) -> None:
+    """Verify optional .lrc bar alignment and isolated Vocal CQT spectrogram rendering."""
+    import soundfile as sf
+    from band_tab_ai.microscope import align_lrc_to_bars, render_vocal_cqt_pack
+
+    grid = _make_sample_grid(bpm=120.0, total_bars=4)
+    lrc = tmp_path / "sample.lrc"
+    lrc.write_text("[offset:0]\n[00:02.00]Line One\n[00:04.50]Line Two\n", encoding="utf-8")
+    res = align_lrc_to_bars(lrc, grid, out_txt=tmp_path / "lyrics_bars.txt")
+    assert res["line_count"] == 2
+    assert res["vocal_bars"] == [2, 3]
+    assert (tmp_path / "lyrics_bars.txt").exists()
+
+    sr = 22050
+    t = np.linspace(0, 8.0, 8 * sr, endpoint=False, dtype=np.float32)
+    voc = 0.25 * np.sin(2 * np.pi * 440.0 * t) + 0.15 * np.sin(2 * np.pi * 554.37 * t)  # 2-voice harmony A4+C#5
+    voc_wav = tmp_path / "vocals.wav"
+    sf.write(str(voc_wav), voc, sr)
+
+    vpack = render_vocal_cqt_pack(voc_wav, grid, out_dir=tmp_path / "voc_pack", bars_per_image=4, lyrics_by_bar=res["lyrics_by_bar"])
+    assert vpack["vocal_png_count"] == 1
+    assert Path(vpack["vocal_pngs"][0]).exists()
+
+
