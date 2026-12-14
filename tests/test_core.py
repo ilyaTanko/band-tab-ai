@@ -630,3 +630,44 @@ def test_universal_importer_midi_musicxml_and_gp7_with_biomechanical_fingering(t
     bs_gp = import_external_score(gp_path)
     assert len(bs_gp.tracks) == 3
     assert [n.pitch for n in bs_gp.tracks[1].notes] == [64, 67, 69, 72]
+
+
+def test_lead_avoids_low_strings_and_vocal_sax_harmonica_export(tmp_path: Path) -> None:
+    """Verify Lead Guitar avoids strings 5-6 (accepting higher frets on strings 1-4) and Vocal exports Sax/Harmonica concert pitch."""
+    import zipfile
+    from band_tab_ai.fretboard import solve_track_fingering
+
+    grid = _make_sample_grid(bpm=140.0, total_bars=2)
+    # Mid-register melody (F#3=54, A3=57, B3=59, C#4=61, E4=64, F#4=66, A4=69) — all playable on strings 1-4!
+    pitches = [54, 57, 59, 61, 64, 66, 69, 66]
+    lead = TrackScore(
+        name="Lead",
+        role="lead_guitar",
+        midi_program=29,
+        tuning=list(STANDARD_GUITAR_TUNING),
+        notes=[
+            NoteEvent(start_sec=i * 0.25, end_sec=(i + 1) * 0.25, pitch=p, bar=1, beat_pos=i * 0.5, duration_beats=0.5)
+            for i, p in enumerate(pitches)
+        ],
+    )
+    solved, rep = solve_track_fingering(lead, preserve_all_notes=True, bpm=140.0)
+    assert rep["zero_drop"] is True
+    assert all((n.string or 6) <= 4 for n in solved.notes), f"Lead leaked onto strings 5-6: {[(n.pitch, n.string, n.fret) for n in solved.notes]}"
+
+    for prog, expected_path in [(65, "Wind/Saxophones/Alto Sax"), (22, "Wind/Harmonica/Harmonica")]:
+        voc = TrackScore(
+            name="Vocal",
+            role="vocal",
+            midi_program=prog,
+            tuning=[],
+            notes=[NoteEvent(start_sec=0.0, end_sec=0.5, pitch=69, bar=1, beat_pos=0.0, duration_beats=1.0)],
+        )
+        score = BandScore(title="Vocal Timbre", artist="Test", source_audio="x.wav", grid=grid, tracks=[voc, solved])
+        out_gp = tmp_path / f"voc_{prog}.gp"
+        write_band_gp(score, out_gp)
+        with zipfile.ZipFile(out_gp, "r") as zf:
+            xml_text = zf.read("Content/score.gpif").decode("utf-8")
+        assert f"<Program>{prog}</Program>" in xml_text
+        assert expected_path in xml_text
+        assert "<Chromatic>0</Chromatic>" in xml_text
+

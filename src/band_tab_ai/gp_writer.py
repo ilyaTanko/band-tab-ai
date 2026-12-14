@@ -147,13 +147,19 @@ def _drum_instrument_set_xml() -> str:
     )
 
 
-def _pitched_instrument_set_xml(role: str) -> str:
+def _pitched_instrument_set_xml(role: str, midi_program: int = 0) -> str:
     if role == "bass":
         name, itype = "Electric Bass", "electricBass"
     elif role == "keyboard":
         name, itype = "Acoustic Piano", "acousticPiano"
     elif role == "vocal":
-        name, itype = "Lead Vocals", "vocals"
+        # Keep Type='vocals' so GP7/8 & TuxGuitar render concert pitch (no Eb sax transposition)
+        if midi_program == 22:
+            name, itype = "Harmonica", "vocals"
+        elif midi_program in (64, 65, 66, 67):
+            name, itype = "Alto Sax", "vocals"
+        else:
+            name, itype = "Lead Vocals", "vocals"
     else:
         name, itype = "Electric Guitar", "electricGuitar"
     return f"""<InstrumentSet>
@@ -236,8 +242,16 @@ def _build_track_xml(t_idx: int, ts: TrackScore, primary_ch: int, secondary_ch: 
         inst_label = "Guitar"
         playing_style = "Default"
         transpose_oct = 0
-        inst_set_xml = _pitched_instrument_set_xml(ts.role)
-        sound_path = "Vocals/Vocals/Voice Oohs" if ts.role == "vocal" else "Orchestra/Keyboard/Acoustic Piano"
+        inst_set_xml = _pitched_instrument_set_xml(ts.role, ts.midi_program)
+        if ts.role == "vocal":
+            if ts.midi_program == 22:
+                sound_path = "Wind/Harmonica/Harmonica"
+            elif ts.midi_program in (64, 65, 66, 67):
+                sound_path = "Wind/Saxophones/Alto Sax"
+            else:
+                sound_path = "Vocals/Vocals/Voice Oohs"
+        else:
+            sound_path = "Orchestra/Keyboard/Acoustic Piano"
         bitset = "000000"
     else:
         low_to_high = list(reversed(ts.tuning))

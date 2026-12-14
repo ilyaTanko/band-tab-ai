@@ -49,5 +49,7 @@ description: "Antigravity Full-Power Profile (Vision + Native Audio): Agent-nati
    Share the native UTF-8 `.gp` (Guitar Pro 7/8 & TuxGuitar ready, supporting triplets, 32nds, cross-bar ties, H/P, pre-bends, harmonics, faithful rests & per-bar key changes), gate summary, and 3 spot-check bars.
 
 
-## Antigravity Exclusive Advantage (Native Audio Cross-Check)
-- For dense Guitar Solos or ambiguous 8th-note pedal passages, slice `8–20s` clips of isolated `stems/guitar.wav` or `audition/seq_orig_then_synth_B*.mp3` and cross-check directly with `gemini-api analyze -m gemini-4-hydrogen` (or your native audio tool) before finalizing the `.gp`.
+## Antigravity Exclusive Advantage (Native Audio Cross-Check) & v0.8.2 Ergonomics
+- **Direct Multimodal Audio Listening First**: When verifying dense Guitar Solos, 16th-note syncopations, or `audition/seq_orig_then_synth_B*.mp3` A/B clips, listen directly via your native audio reader (`read_file` on `.mp3`/`.wav`) whenever supported — avoid calling external `gemini-api` CLI unnecessarily.
+- **Lead Guitar String Preference**: `band-tab-ai fingering` avoids 5th/6th strings for `lead_guitar` melodies and prefers clear mid/high frets on strings 1–4; avoid chopping sustained lead notes into repeated single 8th notes without genuine pick-attack onsets.
+- **Vocal Track Timbre**: For `role="vocal"` tracks, default to concert-pitch **Alto Sax (`midi_program=65`)** or **Harmonica (`midi_program=22`)** so TuxGuitar / GP7–8 renders clear singing vocal lines without Eb transposition.

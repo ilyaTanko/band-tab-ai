@@ -296,6 +296,30 @@ def _section_style_and_technique_cost(
     if has_vib_or_slide and open_count > 0:
         cost += 8.0
 
+    if role == "lead_guitar" and style not in ("power_chord", "palm_mute"):
+        # Lead electric guitar strongly prefers strings 1-4 (especially 1-3) in mid/high frets
+        # rather than muddy 5th/6th strings; players gladly shift up the neck to keep lead tone clear!
+        pitches = [e.pitch for e in events]
+        is_low_octave = (
+            len(voicing) == 2
+            and (max(pitches) - min(pitches) == 12)
+            and abs(strings[0] - strings[1]) == 2
+            and min(pitches) < 52
+        )
+        for s, f in voicing:
+            if s == 6:
+                cost += 12.0
+            elif s == 5:
+                cost += 1.5 if is_low_octave else 7.5
+            elif s <= 3:
+                cost -= 1.6
+            elif s == 4:
+                cost -= 0.5
+        if 5 <= center <= 17:
+            cost -= 1.4
+        if open_count > 0 and len(voicing) == 1 and style not in ("clean_chord", "arpeggio"):
+            cost += 3.5
+
     if style in ("power_chord", "palm_mute"):
         if center > 10:
             cost += (center - 10) * 1.4
@@ -781,8 +805,11 @@ def _find_zero_drop_voicings(
         return [fallback], [assign_fingers_to_voicing(fallback, role=role, max_fret_span=max_span, high_fret_max_span=high_fret_max_span)], False
 
     # Cap combinatorial search if 5-6 note chord has huge Cartesian product
-    # Prioritize compact/lower fret options first per pitch
-    trimmed_opts = [sorted(o, key=lambda x: (x[1] > 15, x[1]))[:4] for o in opts_lists]
+    # For lead_guitar, prioritize strings 1-4 (even at higher frets up to 20+) over strings 5-6!
+    if role == "lead_guitar":
+        trimmed_opts = [sorted(o, key=lambda x: (x[0] >= 5, x[1] > 19, x[1]))[:4] for o in opts_lists]
+    else:
+        trimmed_opts = [sorted(o, key=lambda x: (x[1] > 15, x[1]))[:4] for o in opts_lists]
 
     playable_cands: list[tuple[float, tuple[tuple[int, int], ...], dict]] = []
     fallback_best: tuple[float, tuple[tuple[int, int], ...], dict] | None = None
@@ -797,7 +824,11 @@ def _find_zero_drop_voicings(
         fretted = [f for _, f in combo if f > 0]
         avg_fret = (sum(fretted) / len(fretted)) if fretted else 0.0
 
-        cost = he["span_mm"] * 0.06 + string_gaps * 1.8 + avg_fret * 0.12
+        if role == "lead_guitar":
+            low_str_pen = sum(10.0 if s == 6 else (6.0 if s == 5 else 0.0) for s in strings)
+            cost = he["span_mm"] * 0.06 + string_gaps * 1.8 + low_str_pen
+        else:
+            cost = he["span_mm"] * 0.06 + string_gaps * 1.8 + avg_fret * 0.12
         if he["is_barre"]:
             cost += 1.2 if n_notes <= 3 else -1.5  # reward standard 5-6 string barre chords!
         if n_notes == 2 and abs(events[1].pitch - events[0].pitch) == 12 and abs(strings[0] - strings[1]) == 2 and he["span_frets"] in (2, 3):
