@@ -116,22 +116,6 @@ band-tab-ai import "external_draft.mid" --out "./work/song/band_score.json" --so
 
 *（仓库仍保留 `band-tab-ai run` 作为快速参考底稿命令，但真正可弹的吉他与乐队总谱强烈推荐走上述 Agent 6 步闭环。）*
 
-### 逐轨核对节奏
-
-`inspect` 会在写谱前生成 `rhythm_reference.json`。每个分轨按小节列出起音时间 `attacks_sec`（从录音开头算起，单位为秒）和有声的十六分音符位置 `sounding`（从 1 开始编号，在每格中点检测）。先听辨起音、延音和休止，再确定音高。仅凭贝斯根音无法判断何时再次拨弦。
-
-```bash
-band-tab-ai audition "./work/song/band_score.json" --bars 17-20 --json
-```
-
-打开 `audition/rhythm_*.wav`，左声道是原始分轨，右声道是谱面合成音。小节范围只决定导出的试听片段。`audition` 和 `audit` 都会核对音频覆盖的所有小节，并将 `rhythm_audit` 写入各自的 JSON 报告。
-
-- `differences` 列出漏记或多记的起音时间（秒）和延音、休止有出入的十六分音符位置。延音线连接的音符只算一次起音，同时发声的音符也只算一次。鼓轨不比较时值。
-- `recurring` 标出至少三个谱面节奏相同的小节中，在同一位置反复漏记或多记的起音。批量修改前请逐小节核实。
-- `onset_f1_pct` 衡量起音时间的一致性。匹配误差须在 50 毫秒以内，且小于十六分音符时长的一半。共用同一分轨的声部会合并核对，缺少对应分轨时会标记为跳过。
-
-串音、混响和较弱的起音都可能导致误报。检查不会改写谱面。`gate --strict-audio` 对每个可用分轨执行 `min_onset_f1_pct` 阈值检查。即使全曲通过，重复出现的差异仍会提示复核。
-
 ---
 
 ## 🤖 选择你的 AI Harness（一条命令安装适配包）
@@ -151,7 +135,7 @@ band-tab-ai audition "./work/song/band_score.json" --bars 17-20 --json
 
 ## 🧪 运行单元测试
 
-测试使用合成音频，无需 GPU 或下载模型，覆盖原生 `.gp` 导出、导入、指法、和声、节奏、残差诊断和 `gate`。
+无需 GPU 与模型权重，3 秒内跑完 15 项全量核心单测（原生 `.gp` 技巧与三连音编译、MIDI/MusicXML/GP 通用导入、HMM 转调追踪、日摇变化音白名单与泛音排雷、左手 648mm/4指/毫秒换把生物力学、推弦合并、16 分放大镜、残差诊断与 `gate` 门禁）：
 
 ```bash
 pytest -v
