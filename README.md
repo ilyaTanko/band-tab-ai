@@ -118,6 +118,22 @@ band-tab-ai import "external_draft.mid" --out "./work/song/band_score.json" --so
 
 *(An optional `band-tab-ai run` command is also included for quick rough multi-track drafts, though the Agent-Native 6-tool loop above is strongly recommended for playable guitar scores.)*
 
+### Check the rhythm of each instrument
+
+`inspect` writes `rhythm_reference.json` before you enter notes. For each stem and bar, `attacks_sec` gives attack times in seconds from the start of the recording. `sounding` lists the sixteenth-note positions with sound at their midpoint, counting from 1. Use these as listening cues. A bass root alone tells you little about where to pick again.
+
+```bash
+band-tab-ai audition "./work/song/band_score.json" --bars 17-20 --json
+```
+
+Open `audition/rhythm_*.wav` to hear the stem on the left and the written part on the right. The range selects the clips. Both `audition` and `audit` check all covered bars and save `rhythm_audit` in their JSON reports.
+
+- `differences` lists missing and extra attacks in seconds and differences in sounding sixteenths. Consecutive tied notes have one attack. Simultaneous hits count once. Drum lengths are ignored.
+- `recurring` flags a missing or extra attack at the same sixteenth in at least three bars with the same written rhythm. Check the listed bars before copying a fix.
+- `onset_f1_pct` measures attack timing. A match must be within 50 ms and less than half a sixteenth apart. Tracks that share a stem are checked together. Missing stems are marked as skipped.
+
+Bleed, reverb and weak attacks can produce false warnings. The checks leave the score unchanged. `gate --strict-audio` enforces `min_onset_f1_pct` for each available stem. Recurring differences remain advisory even when the song passes.
+
 ---
 
 ## 🤖 Choose Your AI Harness (One-Command Setup)
@@ -139,7 +155,7 @@ Cloning this repo directly into Claude Code, Codex, or DeepSeek also works zero-
 
 ## 🧪 Running Tests
 
-15 pure-Python unit tests run in `< 3 seconds` with zero GPU or model downloads (covering native `.gp` techniques/triplets/ties/key-changes, universal MIDI/MusicXML/GP import, HMM modulation tracking, J-Rock chromatic whitelist & harmonic ghost detection, 648mm biomechanical 4-finger/ms-shift solver, split-bend articulation merger, 16th-note zoom microscope, residual diagnostics & `gate`):
+The tests use synthetic audio and require no GPU or model downloads. They cover native `.gp` export, imports, fingering, harmony, rhythm, residual diagnostics and `gate`.
 
 ```bash
 pytest -v
